@@ -1,24 +1,14 @@
 /* ==========================================================================
-   Executive Arabic (RTL) Real Estate Sales CRM & Team Leader Dashboard v2
-   Supports:
-   - Zero-config LocalStorage Mode (instant GitHub Pages deploy)
-   - Optional Supabase PostgreSQL + Realtime Mode (via Settings modal)
-   - Phone Normalization (01xxxxxxxxx) & Duplicate Prevention
-   - Drag & Drop Kanban Pipeline + Table View Toggle
-   - Activity Log / Audit Trail (manual vs system notes)
-   - Quick Follow-up Rescheduling (+1 / +3 / +7 days) & WhatsApp Templates
-   - Admin Rep is_active Toggle & Round-Robin Auto-Assignment
-   - Pagination (50 rows/page) + Loading Skeletons + Double-click Protection
+   Executive Arabic (RTL) Real Estate Sales CRM & Team Leader Dashboard v3
+   Complete Supabase Auth, RBAC & Team Users Management (`public.profiles`)
    ========================================================================== */
 
 (() => {
   "use strict";
 
-  const STORAGE_KEY = "eg_realestate_crm_v1";
   const THEME_KEY = "eg_realestate_crm_theme";
   const SB_CONFIG_KEY = "eg_realestate_crm_supabase_cfg";
   const PAGE_SIZE = 50;
-  const CURRENT_ACTOR = "مدير الفريق";
 
   // Pipeline Stages Configuration
   const STAGES = [
@@ -63,6 +53,50 @@
         `أهلاً بحضرتك أستاذ/ة ${lead.name}،\nبنأكد مع حضرتك موعد المعاينة لمشروع/وحدة ${lead.area}.\nهيكون في استقبال حضرتك مستشار المبيعات لشرح كل التفاصيل على الطبيعة، يرجى تأكيد الوقت الأنسب لحضرتك. بنشرف بوجودك دايماً!`,
     },
   ];
+
+  // ==================== APP STATE ====================
+  let supabaseClient = null;
+  let supabaseRealtimeChannel = null;
+  let currentProfile = null; // { id, full_name, email, role: 'admin'|'sales', monthly_target, is_active }
+
+  let state = {
+    profiles: [],
+    leads: [],
+    target: { amount: 25000000, deals: 8 },
+  };
+
+  let activeTab = "overview";
+  let currentView = "table"; // "table" | "kanban"
+  let chartDistMode = "area"; // "area" | "source"
+  let activeNoteFilter = "all"; // "all" | "manual" | "system"
+  let visibleRowsLimit = PAGE_SIZE;
+  let draggedLeadId = null;
+
+  let repChartInstance = null;
+  let distChartInstance = null;
+  let areaBarChartInstance = null;
+  let parsedPasteLeads = [];
+
+  const filters = {
+    search: "",
+    repId: "all",
+    stage: "all",
+    area: "all",
+    source: "all",
+    priority: "all",
+    sort: "followup_asc",
+    overdueOnly: false,
+    todayOnly: false,
+    overdueTabRep: "all",
+  };
+
+  function isAdmin() {
+    return currentProfile && currentProfile.role === "admin";
+  }
+
+  function currentActorName() {
+    return currentProfile?.full_name || currentProfile?.email || "مستخدم";
+  }
 
   // ==================== DATE HELPERS (Local TZ safe) ====================
   function getTodayISO() {
@@ -124,7 +158,6 @@
   // ==================== PHONE NORMALIZATION (01xxxxxxxxx) ====================
   function normalizeEgyptianPhone(raw) {
     if (!raw) return "";
-    // Convert Arabic-Indic digits (٠١٢...) to Western digits (012...)
     const western = String(raw).replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d));
     let digits = western.replace(/\D/g, "");
     if (digits.startsWith("0020")) digits = digits.slice(4);
@@ -139,13 +172,12 @@
     const norm = normalizeEgyptianPhone(lead.phone);
     let waNum = norm;
     if (norm.startsWith("01") && norm.length === 11) {
-      waNum = "2" + norm; // 201xxxxxxxxx
+      waNum = "2" + norm;
     } else if (!norm.startsWith("20") && norm.length >= 10) {
       waNum = norm.startsWith("0") ? "20" + norm.slice(1) : norm;
     }
     if (!waNum || waNum.length < 10) return "#";
-    const text = template.build(lead);
-    return `https://wa.me/${waNum}?text=${encodeURIComponent(text)}`;
+    return `https://wa.me/${waNum}?text=${encodeURIComponent(template.build(lead))}`;
   }
 
   function findDuplicateLeadByPhone(rawPhone, excludeLeadId = null) {
@@ -159,370 +191,131 @@
     );
   }
 
-  // ==================== ID & SAMPLE DATA ====================
   function generateId(prefix = "id") {
     return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   }
 
-  function buildSampleData() {
-    const reps = [
-      { id: "rep_1", name: "أحمد محمود", is_active: true, lastAssignedAt: 1 },
-      { id: "rep_2", name: "سارة عبد الرحمن", is_active: true, lastAssignedAt: 2 },
-      { id: "rep_3", name: "كريم السيد", is_active: true, lastAssignedAt: 3 },
-      { id: "rep_4", name: "منى حسن", is_active: true, lastAssignedAt: 4 },
-      { id: "rep_5", name: "عمر خالد", is_active: false, lastAssignedAt: 5 },
-    ];
-
-    const leads = [
-      {
-        id: generateId("ld"),
-        name: "محمود عبد الفتاح الشريف",
-        phone: "01012457890",
-        area: "الكوامل",
-        budget: 2800000,
-        stage: "meeting",
-        repId: "rep_1",
-        priority: "high",
-        source: "إعلانات فيسبوك",
-        nextFollowUp: addDaysISO(-4),
-        createdAt: addDaysISO(-14),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "مهتم بشقة 180م دور ثالث بحري بالقرب من الجامعة الجديدة.", timestamp: "قبل 6 أيام • 03:15 م" },
-          { id: generateId("nt"), noteType: "system", text: "تم تغيير الحالة من متابعة إلى معاينة/ميتنج بواسطة مدير الفريق", timestamp: "قبل 4 أيام • 06:40 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "د. هبة الله مصطفى",
-        phone: "01228765431",
-        area: "ميدان البنوك",
-        budget: 4500000,
-        stage: "followup",
-        repId: "rep_2",
-        priority: "high",
-        source: "توصية عميل",
-        nextFollowUp: addDaysISO(-2),
-        createdAt: addDaysISO(-11),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "تبحث عن مقر إداري أو عيادة طبية 120م تشطيب كامل.", timestamp: "قبل 5 أيام • 12:10 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "خالد إبراهيم الجندي",
-        phone: "01145678902",
-        area: "مول uptown",
-        budget: 6200000,
-        stage: "meeting",
-        repId: "rep_1",
-        priority: "high",
-        source: "معرض / زيارة موقع",
-        nextFollowUp: addDaysISO(0),
-        createdAt: addDaysISO(-9),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "مهتم بمحل تجاري بالدور الأرضي مساحة 65م مع واجهة رئيسية.", timestamp: "قبل يومين • 04:00 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "ياسمين طارق عوض",
-        phone: "01099881122",
-        area: "سوهاج الجديدة",
-        budget: 1950000,
-        stage: "contacted",
-        repId: "rep_3",
-        priority: "medium",
-        source: "إنستجرام",
-        nextFollowUp: addDaysISO(-6),
-        createdAt: addDaysISO(-12),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "طلبت تفاصيل أنظمة السداد على 6 سنوات لشقة 135م.", timestamp: "قبل 6 أيام • 01:30 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "الحاج سعيد عبد المولى",
-        phone: "01554321987",
-        area: "ابني بيتك",
-        budget: 1400000,
-        stage: "new",
-        repId: "rep_4",
-        priority: "medium",
-        source: "مكالمة مباشرة",
-        nextFollowUp: addDaysISO(0),
-        createdAt: addDaysISO(-1),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "يسأل عن قطعة أرض خالصة الأوراق في الحي الرابع.", timestamp: "أمس • 07:20 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "م. عمرو نبيل فوزي",
-        phone: "01066554433",
-        area: "الكوامل",
-        budget: 3400000,
-        stage: "won",
-        repId: "rep_1",
-        priority: "high",
-        source: "إعلانات فيسبوك",
-        nextFollowUp: addDaysISO(10),
-        createdAt: addDaysISO(-25),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "تم توقيع العقد ودفع مقدم الحجز 25% بنجاح.", timestamp: "قبل 3 أيام • 05:00 م" },
-          { id: generateId("nt"), noteType: "system", text: "تم تغيير الحالة من معاينة/ميتنج إلى تم التعاقد بواسطة مدير الفريق", timestamp: "قبل 3 أيام • 05:02 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "رانيا سامي جرجس",
-        phone: "01277889900",
-        area: "مول uptown",
-        budget: 3900000,
-        stage: "won",
-        repId: "rep_2",
-        priority: "high",
-        source: "توصية عميل",
-        nextFollowUp: addDaysISO(14),
-        createdAt: addDaysISO(-22),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "تم التعاقد على وحدة إدارية بالدور الثاني — استلام فوري.", timestamp: "قبل 4 أيام • 02:45 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "إسلام جمال الدين",
-        phone: "01122334455",
-        area: "سوهاج الجديدة",
-        budget: 2300000,
-        stage: "followup",
-        repId: "rep_5",
-        priority: "medium",
-        source: "واتساب",
-        nextFollowUp: addDaysISO(1),
-        createdAt: addDaysISO(-7),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "يقارن بين عرضين في المجاورة الثالثة، المتابعة بعد استشارة الأسرة.", timestamp: "أمس • 11:05 ص" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "وليد حسين نصار",
-        phone: "01033445566",
-        area: "ميدان البنوك",
-        budget: 5100000,
-        stage: "meeting",
-        repId: "rep_3",
-        priority: "high",
-        source: "إعلانات فيسبوك",
-        nextFollowUp: addDaysISO(0),
-        createdAt: addDaysISO(-6),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "يريد شراء دور كامل للاستثمار، لديه كاش جاهز بنسبة 60%.", timestamp: "أمس • 08:15 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "نادية محمد العسال",
-        phone: "01211229988",
-        area: "ابني بيتك",
-        budget: 1650000,
-        stage: "contacted",
-        repId: "rep_4",
-        priority: "low",
-        source: "إنستجرام",
-        nextFollowUp: addDaysISO(3),
-        createdAt: addDaysISO(-5),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "لم ترد على الاتصال الأول، تم إرسال رسالة واتساب بالصور.", timestamp: "قبل يومين • 01:00 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "تامر شريف عبد الله",
-        phone: "01088776655",
-        area: "الكوامل",
-        budget: 2600000,
-        stage: "lost",
-        repId: "rep_5",
-        priority: "low",
-        source: "إعلانات فيسبوك",
-        nextFollowUp: addDaysISO(-10),
-        createdAt: addDaysISO(-20),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "قام بالشراء في مشروع آخر خارج نطاقنا.", timestamp: "قبل 8 أيام • 03:30 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "أماني عبد العزيز",
-        phone: "01566778899",
-        area: "سوهاج الجديدة",
-        budget: 2100000,
-        stage: "new",
-        repId: "rep_2",
-        priority: "medium",
-        source: "إعلانات فيسبوك",
-        nextFollowUp: addDaysISO(-1),
-        createdAt: addDaysISO(-3),
-        notes: [],
-      },
-      {
-        id: generateId("ld"),
-        name: "د. مصطفى كامل رضوان",
-        phone: "01055112233",
-        area: "مول uptown",
-        budget: 4800000,
-        stage: "won",
-        repId: "rep_3",
-        priority: "high",
-        source: "معرض / زيارة موقع",
-        nextFollowUp: addDaysISO(20),
-        createdAt: addDaysISO(-19),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "تم التعاقد على وحدة طبية مميزة — الدفعة الأولى مودعة.", timestamp: "قبل يومين • 06:00 م" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "هاني فتحي أبو زيد",
-        phone: "01199002244",
-        area: "ابني بيتك",
-        budget: 1800000,
-        stage: "followup",
-        repId: "rep_4",
-        priority: "high",
-        source: "واتساب",
-        nextFollowUp: addDaysISO(-3),
-        createdAt: addDaysISO(-10),
-        notes: [
-          { id: generateId("nt"), noteType: "manual", text: "ينتظر معاينة الهندسي للمبنى القائم على الأرض.", timestamp: "قبل 3 أيام • 10:45 ص" },
-        ],
-      },
-      {
-        id: generateId("ld"),
-        name: "سلمى أشرف سليمان",
-        phone: "01244556677",
-        area: "ميدان البنوك",
-        budget: 3100000,
-        stage: "new",
-        repId: "rep_1",
-        priority: "medium",
-        source: "إنستجرام",
-        nextFollowUp: addDaysISO(2),
-        createdAt: addDaysISO(-1),
-        notes: [],
-      },
-    ];
-
-    return {
-      reps,
-      leads,
-      target: { amount: 25000000, deals: 8 },
-    };
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
-  // ==================== APP STATE & SUPABASE ADAPTER ====================
-  let state = loadState();
-  let activeTab = "overview";
-  let currentView = "table"; // "table" | "kanban"
-  let chartDistMode = "area"; // "area" | "source"
-  let activeNoteFilter = "all"; // "all" | "manual" | "system"
-  let visibleRowsLimit = PAGE_SIZE;
-  let draggedLeadId = null;
-  let currentWaLeadId = null;
-
-  let repChartInstance = null;
-  let distChartInstance = null;
-  let areaBarChartInstance = null;
-  let parsedPasteLeads = [];
-
-  let supabaseClient = null;
-  let supabaseRealtimeChannel = null;
-  let isCloudMode = false;
-
-  const filters = {
-    search: "",
-    repId: "all",
-    stage: "all",
-    area: "all",
-    source: "all",
-    priority: "all",
-    sort: "followup_asc",
-    overdueOnly: false,
-    todayOnly: false,
-    overdueTabRep: "all",
-  };
-
-  function loadState() {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.leads) && Array.isArray(parsed.reps)) {
-          // Ensure backward compatibility with is_active & noteType
-          parsed.reps = parsed.reps.map((r) => ({
-            ...r,
-            is_active: r.is_active !== false,
-            lastAssignedAt: r.lastAssignedAt || 0,
-          }));
-          parsed.leads = parsed.leads.map((l) => ({
-            ...l,
-            phone: normalizeEgyptianPhone(l.phone) || l.phone,
-            notes: Array.isArray(l.notes)
-              ? l.notes.map((n) => ({ ...n, noteType: n.noteType || "manual" }))
-              : [],
-          }));
-          if (!parsed.target) parsed.target = { amount: 25000000, deals: 8 };
-          return parsed;
-        }
-      }
-    } catch (err) {
-      console.warn("Could not read LocalStorage:", err);
-    }
-    const fresh = buildSampleData();
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
-    } catch (err) {
-      console.warn("Could not save initial LocalStorage:", err);
-    }
-    return fresh;
+  function getStageMeta(stageId) {
+    return STAGES.find((s) => s.id === stageId) || STAGES[0];
   }
 
-  function saveLocalState() {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch (err) {
-      console.error("Failed to save state:", err);
-      showToast("تعذّر الحفظ في المتصفح (تحقق من المساحة المتاحة).", "error");
-    }
+  function getProfileById(id) {
+    return state.profiles.find((p) => p.id === id) || null;
   }
 
-  // Round-Robin helper: selects next active sales rep only
+  function getRepName(repId) {
+    const p = getProfileById(repId);
+    return p ? p.full_name || p.email || "مندوب" : "غير معيّن";
+  }
+
+  function isLeadClosed(lead) {
+    return lead.stage === "won" || lead.stage === "lost";
+  }
+
+  function isLeadOverdue(lead) {
+    if (isLeadClosed(lead)) return false;
+    const diff = getDaysDiffFromToday(lead.nextFollowUp);
+    return diff !== null && diff < 0;
+  }
+
+  function isLeadToday(lead) {
+    if (isLeadClosed(lead)) return false;
+    const diff = getDaysDiffFromToday(lead.nextFollowUp);
+    return diff === 0;
+  }
+
+  function mapStatusInputToStageId(raw) {
+    if (!raw) return "new";
+    const s = String(raw).trim().toLowerCase();
+    if (s.includes("تعاقد") || s.includes("مغلق") || s.includes("won") || s.includes("closed")) return "won";
+    if (s.includes("ملغي") || s.includes("مرفوض") || s.includes("lost") || s.includes("cancel")) return "lost";
+    if (s.includes("معاينة") || s.includes("ميتنج") || s.includes("meeting") || s.includes("visit")) return "meeting";
+    if (s.includes("متابعة") || s.includes("follow")) return "followup";
+    if (s.includes("تواصل") || s.includes("contact")) return "contacted";
+    return "new";
+  }
+
+  // Round-Robin helper: excludes inactive profiles (is_active === false)
   function getNextRoundRobinRepId() {
-    const activeReps = state.reps.filter((r) => r.is_active !== false);
-    if (activeReps.length === 0) return state.reps[0]?.id || "";
-    activeReps.sort((a, b) => (a.lastAssignedAt || 0) - (b.lastAssignedAt || 0));
-    const chosen = activeReps[0];
+    const activeSales = state.profiles.filter((p) => p.is_active !== false);
+    if (activeSales.length === 0) return state.profiles[0]?.id || "";
+    activeSales.sort((a, b) => (a.lastAssignedAt || 0) - (b.lastAssignedAt || 0));
+    const chosen = activeSales[0];
     chosen.lastAssignedAt = Date.now();
     return chosen.id;
   }
 
-  // ==================== OPTIONAL SUPABASE INTEGRATION ====================
-  function getSupabaseConfig() {
-    try {
-      const raw = localStorage.getItem(SB_CONFIG_KEY);
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
+  // ==================== THEME HANDLING ====================
+  function initTheme() {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === "dark") document.documentElement.classList.add("dark");
+    else if (saved === "light") document.documentElement.classList.remove("dark");
+    updateThemeIcons();
+  }
+
+  function toggleTheme() {
+    const isDark = document.documentElement.classList.toggle("dark");
+    localStorage.setItem(THEME_KEY, isDark ? "dark" : "light");
+    updateThemeIcons();
+    if (activeTab === "analytics" && isAdmin()) renderCharts();
+  }
+
+  function updateThemeIcons() {
+    const iconName = document.documentElement.classList.contains("dark") ? "sun" : "moon";
+    const headerIcon = document.getElementById("themeIcon");
+    const authIcon = document.getElementById("authThemeIcon");
+    if (headerIcon) headerIcon.setAttribute("data-lucide", iconName);
+    if (authIcon) authIcon.setAttribute("data-lucide", iconName);
+    refreshIcons();
+  }
+
+  function refreshIcons() {
+    if (window.lucide && typeof window.lucide.createIcons === "function") {
+      window.lucide.createIcons();
     }
   }
 
-  function updateSyncBadge(mode, text) {
-    const dot = document.getElementById("syncStatusDot");
-    const label = document.getElementById("syncStatusText");
-    if (!dot || !label) return;
-    label.textContent = text;
-    dot.className = "w-1.5 h-1.5 rounded-full " + (mode === "cloud" ? "bg-emerald-500" : mode === "error" ? "bg-red-500" : "bg-[#B08D57]");
+  // ==================== UI HELPERS ====================
+  function showToast(message, type = "success") {
+    const container = document.getElementById("toastContainer");
+    if (!container) return;
+    const iconName = type === "error" ? "alert-circle" : type === "info" ? "info" : "check-circle-2";
+    const iconColor = type === "error" ? "text-red-500" : type === "info" ? "text-[#B08D57]" : "text-emerald-600 dark:text-emerald-400";
+    const toast = document.createElement("div");
+    toast.className = "toast-item pointer-events-auto rounded-xl px-4 py-3 flex items-center gap-2.5 text-xs font-bold";
+    toast.innerHTML = `<i data-lucide="${iconName}" class="w-4 h-4 shrink-0 ${iconColor}"></i><span class="leading-snug">${escapeHtml(message)}</span>`;
+    container.appendChild(toast);
+    refreshIcons();
+    setTimeout(() => {
+      toast.style.opacity = "0";
+      toast.style.transform = "translateY(8px)";
+      toast.style.transition = "all 0.2s ease";
+      setTimeout(() => toast.remove(), 220);
+    }, 3400);
+  }
+
+  function openModal(id) {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    refreshIcons();
+  }
+
+  function closeModal(id) {
+    const el = document.getElementById(id);
+    if (el) el.classList.add("hidden");
+    if (!document.querySelector(".modal-backdrop:not(.hidden)")) {
+      document.body.style.overflow = "";
+    }
   }
 
   function setGlobalLoading(active, text = "جاري مزامنة البيانات...") {
@@ -554,33 +347,232 @@
     }
   }
 
-  async function connectSupabase(url, key, showSuccessToast = true) {
-    if (!window.supabase || !url || !key) return false;
+  // ==================== SUPABASE CONFIG & CLIENT ====================
+  function getSupabaseConfig() {
     try {
-      setGlobalLoading(true, "جاري الاتصال بـ Supabase...");
-      const client = window.supabase.createClient(url, key);
-      const { data: repsData, error: repsErr } = await client.from("profiles").select("*").order("created_at");
-      if (repsErr) throw repsErr;
+      const raw = localStorage.getItem(SB_CONFIG_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
 
-      const { data: leadsData, error: leadsErr } = await client.from("leads").select("*, lead_notes(*)").order("created_at", { ascending: false });
-      if (leadsErr) throw leadsErr;
+  function saveSupabaseConfig(url, key) {
+    localStorage.setItem(SB_CONFIG_KEY, JSON.stringify({ url, key }));
+  }
 
-      const { data: settingsData } = await client.from("app_settings").select("*").eq("id", 1).maybeSingle();
+  function ensureSupabaseClient() {
+    const cfg = getSupabaseConfig();
+    if (!cfg || !cfg.url || !cfg.key || !window.supabase) return null;
+    if (!supabaseClient) {
+      supabaseClient = window.supabase.createClient(cfg.url, cfg.key);
+    }
+    return supabaseClient;
+  }
 
-      supabaseClient = client;
-      isCloudMode = true;
-      localStorage.setItem(SB_CONFIG_KEY, JSON.stringify({ url, key }));
+  function showLoginError(message) {
+    const box = document.getElementById("loginErrorBox");
+    const txt = document.getElementById("loginErrorText");
+    txt.textContent = message;
+    box.classList.remove("hidden");
+    refreshIcons();
+  }
 
-      state.reps = (repsData || []).map((r) => ({
-        id: r.id,
-        name: r.full_name || r.name || r.email || "مندوب",
-        email: r.email || "",
-        role: r.role || "sales",
-        monthly_target: Number(r.monthly_target) || 0,
-        is_active: r.is_active !== false,
-        lastAssignedAt: r.last_assigned_at ? new Date(r.last_assigned_at).getTime() : 0,
+  function hideLoginError() {
+    document.getElementById("loginErrorBox").classList.add("hidden");
+  }
+
+  function showAuthScreen(errorMessage = "") {
+    document.getElementById("appShell").classList.add("hidden");
+    document.getElementById("authGate").classList.remove("hidden");
+    document.getElementById("authCheckingBox").classList.add("hidden");
+    document.getElementById("loginForm").classList.remove("hidden");
+    if (errorMessage) showLoginError(errorMessage);
+    refreshIcons();
+  }
+
+  function showDashboardShell() {
+    document.getElementById("authGate").classList.add("hidden");
+    document.getElementById("appShell").classList.remove("hidden");
+    applyRoleBasedUI();
+    refreshIcons();
+  }
+
+  function applyRoleBasedUI() {
+    const admin = isAdmin();
+    const displayName = currentActorName();
+    document.getElementById("headerUserName").textContent = displayName;
+    document.getElementById("headerUserAvatar").textContent = (displayName.trim()[0] || "م").toUpperCase();
+
+    const badge = document.getElementById("headerUserRoleBadge");
+    if (admin) {
+      badge.textContent = "مدير الفريق";
+      badge.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#B08D57]/20 text-[#826230] dark:text-[#e6c68f] shrink-0";
+    } else {
+      badge.textContent = "مندوب مبيعات";
+      badge.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/15 text-sky-700 dark:text-sky-300 shrink-0";
+    }
+
+    // Strictly hide all Admin-only UI elements from sales users
+    document.querySelectorAll('[data-admin-only="true"]').forEach((el) => {
+      el.classList.toggle("hidden", !admin);
+    });
+
+    // If a sales user somehow was on an admin tab, force back to overview
+    if (!admin && (activeTab === "analytics" || activeTab === "users")) {
+      switchTab("overview");
+    }
+  }
+
+  // ==================== AUTHENTICATION FLOW ====================
+  function translateAuthError(err) {
+    const msg = (err?.message || "").toLowerCase();
+    if (msg.includes("invalid login credentials")) {
+      return "البريد الإلكتروني أو كلمة المرور غير صحيحة.";
+    }
+    if (msg.includes("email not confirmed")) {
+      return "لم يتم تأكيد البريد الإلكتروني بعد. عطّل خيار Confirm email في إعدادات Supabase Auth.";
+    }
+    if (msg.includes("network") || msg.includes("fetch")) {
+      return "تعذّر الاتصال بخادم Supabase. تحقق من الإنترنت وإعدادات المشروع.";
+    }
+    return err?.message || "حدث خطأ أثناء تسجيل الدخول.";
+  }
+
+  async function verifyProfileAndEnter(user) {
+    const client = ensureSupabaseClient();
+    if (!client || !user) {
+      showAuthScreen("يرجى إعداد بيانات اتصال Supabase أولاً.");
+      return false;
+    }
+
+    const { data: profile, error } = await client
+      .from("profiles")
+      .select("id, full_name, email, role, monthly_target, is_active, created_at")
+      .eq("id", user.id)
+      .maybeSingle();
+
+    if (error) {
+      console.error("Profile fetch error:", error);
+      await client.auth.signOut();
+      showAuthScreen("تعذّر قراءة ملف المستخدم من جدول profiles: " + error.message);
+      return false;
+    }
+
+    if (!profile) {
+      await client.auth.signOut();
+      showAuthScreen("لم يتم العثور على ملف هذا المستخدم في جدول profiles. تواصل مع مدير الفريق.");
+      return false;
+    }
+
+    // Disabled account check — sign out immediately!
+    if (profile.is_active === false) {
+      await client.auth.signOut();
+      currentProfile = null;
+      showAuthScreen("تم إيقاف هذا الحساب، تواصل مع مدير الفريق");
+      return false;
+    }
+
+    currentProfile = {
+      id: profile.id,
+      full_name: profile.full_name || user.user_metadata?.full_name || user.email,
+      email: profile.email || user.email,
+      role: profile.role === "admin" ? "admin" : "sales",
+      monthly_target: Number(profile.monthly_target) || 0,
+      is_active: profile.is_active !== false,
+    };
+
+    showDashboardShell();
+    await loadAllDataFromSupabase();
+    subscribeSupabaseRealtime();
+    return true;
+  }
+
+  async function handleLoginSubmit(e) {
+    e.preventDefault();
+    hideLoginError();
+
+    const cfg = getSupabaseConfig();
+    if (!cfg || !cfg.url || !cfg.key) {
+      document.getElementById("loginSbConfigPanel").classList.remove("hidden");
+      showLoginError("يرجى إدخال Project URL و Anon Public Key الخاص بمشروع Supabase أولاً.");
+      return;
+    }
+
+    const client = ensureSupabaseClient();
+    const email = document.getElementById("loginEmail").value.trim();
+    const password = document.getElementById("loginPassword").value;
+    const btn = document.getElementById("loginSubmitBtn");
+
+    await withButtonLoading(btn, async () => {
+      try {
+        const { data, error } = await client.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+        await verifyProfileAndEnter(data.user);
+      } catch (err) {
+        console.error("Login error:", err);
+        showLoginError(translateAuthError(err));
+      }
+    }, "جاري تسجيل الدخول...");
+  }
+
+  async function handleLogout() {
+    if (supabaseRealtimeChannel && supabaseClient) {
+      supabaseClient.removeChannel(supabaseRealtimeChannel);
+      supabaseRealtimeChannel = null;
+    }
+    if (supabaseClient) {
+      await supabaseClient.auth.signOut();
+    }
+    currentProfile = null;
+    state = { profiles: [], leads: [], target: { amount: 25000000, deals: 8 } };
+    document.getElementById("loginPassword").value = "";
+    hideLoginError();
+    showAuthScreen();
+    showToast("تم تسجيل الخروج بنجاح.", "info");
+  }
+
+  // ==================== DATA LOADING (SUPABASE `profiles`, `leads`, `lead_notes`) ====================
+  async function loadAllDataFromSupabase(silent = false) {
+    const client = ensureSupabaseClient();
+    if (!client) return;
+
+    try {
+      if (!silent) setGlobalLoading(true, "جاري تحميل بيانات الفريق والعملاء...");
+
+      const [profilesRes, leadsRes, settingsRes] = await Promise.all([
+        client.from("profiles").select("id, full_name, email, role, monthly_target, is_active, created_at").order("created_at", { ascending: true }),
+        client.from("leads").select("*, lead_notes(*)").order("created_at", { ascending: false }),
+        client.from("app_settings").select("*").eq("id", 1).maybeSingle(),
+      ]);
+
+      if (profilesRes.error) throw profilesRes.error;
+      if (leadsRes.error) throw leadsRes.error;
+
+      state.profiles = (profilesRes.data || []).map((p) => ({
+        id: p.id,
+        full_name: p.full_name || p.email || "مندوب",
+        email: p.email || "",
+        role: p.role === "admin" ? "admin" : "sales",
+        monthly_target: Number(p.monthly_target) || 0,
+        is_active: p.is_active !== false,
+        created_at: p.created_at || "",
+        lastAssignedAt: 0,
       }));
-      state.leads = (leadsData || []).map((l) => ({
+
+      // Keep currentProfile in sync if Admin updated self
+      const refreshedMe = state.profiles.find((p) => p.id === currentProfile?.id);
+      if (refreshedMe) {
+        if (refreshedMe.is_active === false) {
+          await handleLogout();
+          showLoginError("تم إيقاف هذا الحساب، تواصل مع مدير الفريق");
+          return;
+        }
+        currentProfile = { ...refreshedMe };
+        applyRoleBasedUI();
+      }
+
+      state.leads = (leadsRes.data || []).map((l) => ({
         id: l.id,
         name: l.name,
         phone: normalizeEgyptianPhone(l.phone_normalized || l.phone),
@@ -598,192 +590,70 @@
             id: n.id,
             noteType: n.note_type || "manual",
             text: n.text,
+            authorName: n.author_name || "",
             timestamp: new Date(n.created_at).toLocaleString("ar-EG", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }),
           })),
       }));
-      if (settingsData) {
-        state.target = { amount: Number(settingsData.target_amount) || 25000000, deals: Number(settingsData.target_deals) || 8 };
+
+      if (settingsRes.data) {
+        state.target = {
+          amount: Number(settingsRes.data.target_amount) || 25000000,
+          deals: Number(settingsRes.data.target_deals) || 8,
+        };
       }
 
-      subscribeSupabaseRealtime();
-      updateSyncBadge("cloud", "Supabase متصل");
+      document.getElementById("syncStatusText").textContent = "Supabase متصل";
+      document.getElementById("syncStatusDot").className = "w-1.5 h-1.5 rounded-full bg-emerald-500";
       renderAll();
-      if (showSuccessToast) showToast("تم الاتصال بقاعدة بيانات Supabase بنجاح!");
-      return true;
     } catch (err) {
-      console.error("Supabase connection error:", err);
-      isCloudMode = false;
-      supabaseClient = null;
-      updateSyncBadge("error", "خطأ اتصال");
-      showToast(`تعذّر الاتصال بـ Supabase: ${err.message || "تحقق من المفاتيح وملف SQL"}`, "error");
-      return false;
+      console.error("Load error:", err);
+      document.getElementById("syncStatusText").textContent = "خطأ مزامنة";
+      document.getElementById("syncStatusDot").className = "w-1.5 h-1.5 rounded-full bg-red-500";
+      showToast(`خطأ في تحميل البيانات: ${err.message}`, "error");
     } finally {
-      setGlobalLoading(false);
+      if (!silent) setGlobalLoading(false);
     }
   }
 
   function subscribeSupabaseRealtime() {
     if (!supabaseClient) return;
-    if (supabaseRealtimeChannel) {
-      supabaseClient.removeChannel(supabaseRealtimeChannel);
-    }
+    if (supabaseRealtimeChannel) supabaseClient.removeChannel(supabaseRealtimeChannel);
+
     supabaseRealtimeChannel = supabaseClient
-      .channel("crm_realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "leads" }, () => {
-        const cfg = getSupabaseConfig();
-        if (cfg) connectSupabase(cfg.url, cfg.key, false);
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "lead_notes" }, () => {
-        const cfg = getSupabaseConfig();
-        if (cfg) connectSupabase(cfg.url, cfg.key, false);
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, () => {
-        const cfg = getSupabaseConfig();
-        if (cfg) connectSupabase(cfg.url, cfg.key, false);
-      })
+      .channel("crm_realtime_v3")
+      .on("postgres_changes", { event: "*", schema: "public", table: "leads" }, () => loadAllDataFromSupabase(true))
+      .on("postgres_changes", { event: "*", schema: "public", table: "lead_notes" }, () => loadAllDataFromSupabase(true))
+      .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, () => loadAllDataFromSupabase(true))
       .subscribe();
   }
 
   async function cloudInsertNote(leadId, text, noteType = "manual") {
-    if (!isCloudMode || !supabaseClient) return;
+    if (!supabaseClient) return;
     const { error } = await supabaseClient.from("lead_notes").insert({
       lead_id: leadId,
       text,
       note_type: noteType,
-      author_name: CURRENT_ACTOR,
+      author_name: currentActorName(),
     });
-    if (error) console.warn("Failed to sync note:", error);
+    if (error) console.warn("Failed to insert note:", error);
   }
 
   async function cloudUpdateLead(leadId, patch) {
-    if (!isCloudMode || !supabaseClient) return;
+    if (!supabaseClient) return;
     const { error } = await supabaseClient.from("leads").update(patch).eq("id", leadId);
     if (error) throw error;
   }
 
-  // ==================== AUDIT LOG HELPER ====================
-  function recordNote(lead, text, noteType = "manual") {
+  function recordNoteLocalAndCloud(lead, text, noteType = "manual") {
     if (!Array.isArray(lead.notes)) lead.notes = [];
-    const entry = {
+    lead.notes.push({
       id: generateId("nt"),
-      noteType, // "manual" | "system"
+      noteType,
       text,
+      authorName: currentActorName(),
       timestamp: nowTimestampArabic(),
-    };
-    lead.notes.push(entry);
-    if (isCloudMode && supabaseClient) {
-      cloudInsertNote(lead.id, text, noteType);
-    }
-    return entry;
-  }
-
-  // ==================== LOOKUP HELPERS ====================
-  function getStageMeta(stageId) {
-    return STAGES.find((s) => s.id === stageId) || STAGES[0];
-  }
-
-  function getRepName(repId) {
-    const rep = state.reps.find((r) => r.id === repId);
-    return rep ? rep.name : "غير معيّن";
-  }
-
-  function isLeadClosed(lead) {
-    return lead.stage === "won" || lead.stage === "lost";
-  }
-
-  function isLeadOverdue(lead) {
-    if (isLeadClosed(lead)) return false;
-    const diff = getDaysDiffFromToday(lead.nextFollowUp);
-    return diff !== null && diff < 0;
-  }
-
-  function isLeadToday(lead) {
-    if (isLeadClosed(lead)) return false;
-    const diff = getDaysDiffFromToday(lead.nextFollowUp);
-    return diff === 0;
-  }
-
-  function escapeHtml(str) {
-    return String(str ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
-
-  function mapStatusInputToStageId(raw) {
-    if (!raw) return "new";
-    const s = String(raw).trim().toLowerCase();
-    if (s.includes("تعاقد") || s.includes("مغلق") || s.includes("won") || s.includes("closed")) return "won";
-    if (s.includes("ملغي") || s.includes("مرفوض") || s.includes("lost") || s.includes("cancel")) return "lost";
-    if (s.includes("معاينة") || s.includes("ميتنج") || s.includes("meeting") || s.includes("visit")) return "meeting";
-    if (s.includes("متابعة") || s.includes("follow")) return "followup";
-    if (s.includes("تواصل") || s.includes("contact")) return "contacted";
-    return "new";
-  }
-
-  // ==================== THEME HANDLING ====================
-  function initTheme() {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === "dark") document.documentElement.classList.add("dark");
-    else if (saved === "light") document.documentElement.classList.remove("dark");
-    updateThemeIcon();
-  }
-
-  function toggleTheme() {
-    const isDark = document.documentElement.classList.toggle("dark");
-    localStorage.setItem(THEME_KEY, isDark ? "dark" : "light");
-    updateThemeIcon();
-    if (activeTab === "analytics") renderCharts();
-  }
-
-  function updateThemeIcon() {
-    const icon = document.getElementById("themeIcon");
-    if (!icon) return;
-    icon.setAttribute("data-lucide", document.documentElement.classList.contains("dark") ? "sun" : "moon");
-    refreshIcons();
-  }
-
-  function refreshIcons() {
-    if (window.lucide && typeof window.lucide.createIcons === "function") {
-      window.lucide.createIcons();
-    }
-  }
-
-  // ==================== TOAST ====================
-  function showToast(message, type = "success") {
-    const container = document.getElementById("toastContainer");
-    if (!container) return;
-    const iconName = type === "error" ? "alert-circle" : type === "info" ? "info" : "check-circle-2";
-    const iconColor = type === "error" ? "text-red-500" : type === "info" ? "text-[#B08D57]" : "text-emerald-600 dark:text-emerald-400";
-    const toast = document.createElement("div");
-    toast.className = "toast-item pointer-events-auto rounded-xl px-4 py-3 flex items-center gap-2.5 text-xs font-bold";
-    toast.innerHTML = `<i data-lucide="${iconName}" class="w-4 h-4 shrink-0 ${iconColor}"></i><span class="leading-snug">${escapeHtml(message)}</span>`;
-    container.appendChild(toast);
-    refreshIcons();
-    setTimeout(() => {
-      toast.style.opacity = "0";
-      toast.style.transform = "translateY(8px)";
-      toast.style.transition = "all 0.2s ease";
-      setTimeout(() => toast.remove(), 220);
-    }, 3200);
-  }
-
-  // ==================== MODALS ====================
-  function openModal(id) {
-    const el = document.getElementById(id);
-    if (el) el.classList.remove("hidden");
-    document.body.style.overflow = "hidden";
-    refreshIcons();
-  }
-
-  function closeModal(id) {
-    const el = document.getElementById(id);
-    if (el) el.classList.add("hidden");
-    if (!document.querySelector(".modal-backdrop:not(.hidden)")) {
-      document.body.style.overflow = "";
-    }
+    });
+    cloudInsertNote(lead.id, text, noteType);
   }
 
   // ==================== POPULATE SELECT OPTIONS ====================
@@ -792,11 +662,9 @@
     const leadStage = document.getElementById("leadStage");
     filterStage.innerHTML = `<option value="all">كل المراحل</option>` + STAGES.map((s) => `<option value="${s.id}">${s.label}</option>`).join("");
     leadStage.innerHTML = STAGES.map((s) => `<option value="${s.id}">${s.label}</option>`).join("");
-    populateDynamicSelects();
   }
 
   function populateDynamicSelects() {
-    // Reps
     const filterRep = document.getElementById("filterRep");
     const leadRep = document.getElementById("leadRep");
     const overdueRepFilter = document.getElementById("overdueRepFilter");
@@ -805,8 +673,8 @@
     const curOverdueRep = overdueRepFilter.value || "all";
     const curLeadRep = leadRep.value || "";
 
-    const repOptions = state.reps
-      .map((r) => `<option value="${r.id}">${escapeHtml(r.name)}${r.is_active === false ? " (غير نشط)" : ""}</option>`)
+    const repOptions = state.profiles
+      .map((p) => `<option value="${p.id}">${escapeHtml(p.full_name)}${p.is_active === false ? " (موقوف)" : ""}</option>`)
       .join("");
 
     filterRep.innerHTML = `<option value="all">كل المندوبين</option>` + repOptions;
@@ -817,14 +685,12 @@
     if ([...overdueRepFilter.options].some((o) => o.value === curOverdueRep)) overdueRepFilter.value = curOverdueRep;
     if ([...leadRep.options].some((o) => o.value === curLeadRep)) leadRep.value = curLeadRep;
 
-    // Areas
     const filterArea = document.getElementById("filterArea");
     const curArea = filterArea.value || "all";
     const uniqueAreas = [...new Set(state.leads.map((l) => (l.area || "").trim()).filter(Boolean))].sort();
     filterArea.innerHTML = `<option value="all">كل المناطق</option>` + uniqueAreas.map((a) => `<option value="${escapeHtml(a)}">${escapeHtml(a)}</option>`).join("");
     if ([...filterArea.options].some((o) => o.value === curArea)) filterArea.value = curArea;
 
-    // Sources
     const filterSource = document.getElementById("filterSource");
     const curSource = filterSource.value || "all";
     const uniqueSources = [...new Set(state.leads.map((l) => (l.source || "").trim()).filter(Boolean))].sort();
@@ -948,7 +814,7 @@
     clearBtn.classList.toggle("hidden", !hasActive);
   }
 
-  // ==================== RENDER LEADS (TABLE OR KANBAN) ====================
+  // ==================== LEADS TABLE & KANBAN ====================
   function renderLeadsSection() {
     updateFilterChipsUI();
     const list = getFilteredLeads();
@@ -960,11 +826,8 @@
     document.getElementById("viewTableBtn").classList.toggle("active", currentView === "table");
     document.getElementById("viewKanbanBtn").classList.toggle("active", currentView === "kanban");
 
-    if (currentView === "kanban") {
-      renderKanbanBoard(list);
-    } else {
-      renderLeadsTable(list);
-    }
+    if (currentView === "kanban") renderKanbanBoard(list);
+    else renderLeadsTable(list);
   }
 
   function renderLeadsTable(fullList) {
@@ -981,7 +844,6 @@
     }
 
     emptyState.classList.add("hidden");
-
     const list = fullList.slice(0, visibleRowsLimit);
     if (fullList.length > visibleRowsLimit) {
       paginationBar.classList.remove("hidden");
@@ -989,6 +851,8 @@
     } else {
       paginationBar.classList.add("hidden");
     }
+
+    const admin = isAdmin();
 
     tbody.innerHTML = list
       .map((lead) => {
@@ -1024,9 +888,7 @@
              </div>`
           : "";
 
-        const stageOptions = STAGES.map(
-          (s) => `<option value="${s.id}" ${s.id === lead.stage ? "selected" : ""}>${s.label}</option>`
-        ).join("");
+        const stageOptions = STAGES.map((s) => `<option value="${s.id}" ${s.id === lead.stage ? "selected" : ""}>${s.label}</option>`).join("");
 
         return `
           <tr class="${overdue ? "row-overdue" : ""}">
@@ -1046,55 +908,30 @@
                 ${stageOptions}
               </select>
             </td>
-            <td class="px-4 py-3 whitespace-nowrap text-xs font-semibold text-secondary">
-              ${escapeHtml(getRepName(lead.repId))}
-            </td>
+            <td class="px-4 py-3 whitespace-nowrap text-xs font-semibold text-secondary">${escapeHtml(getRepName(lead.repId))}</td>
             <td class="px-4 py-3 whitespace-nowrap">
               <span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${pri.classes}">${pri.label}</span>
             </td>
-            <td class="px-4 py-3 whitespace-nowrap">
-              ${followUpHtml}
-              ${quickRescheduleHtml}
-            </td>
+            <td class="px-4 py-3 whitespace-nowrap">${followUpHtml}${quickRescheduleHtml}</td>
             <td class="px-4 py-3 whitespace-nowrap">
               <div class="flex items-center justify-center gap-1.5">
-                <button
-                  type="button"
-                  data-wa-picker="${lead.id}"
-                  class="btn-whatsapp w-8 h-8 rounded-lg flex items-center justify-center"
-                  title="إرسال رسالة واتساب بقالب جاهز"
-                >
+                <button type="button" data-wa-picker="${lead.id}" class="btn-whatsapp w-8 h-8 rounded-lg flex items-center justify-center" title="قوالب واتساب">
                   <i data-lucide="message-circle" class="w-4 h-4"></i>
                 </button>
-                <button
-                  type="button"
-                  data-action-note="${lead.id}"
-                  class="btn-ghost relative w-8 h-8 rounded-lg flex items-center justify-center"
-                  title="سجل المتابعة والنشاط"
-                >
+                <button type="button" data-action-note="${lead.id}" class="btn-ghost relative w-8 h-8 rounded-lg flex items-center justify-center" title="سجل المتابعة والنشاط">
                   <i data-lucide="history" class="w-3.5 h-3.5 text-[#B08D57]"></i>
-                  ${
-                    noteCount > 0
-                      ? `<span class="absolute -top-1 -left-1 min-w-[16px] h-4 px-1 rounded-full bg-[#B08D57] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">${noteCount}</span>`
-                      : ""
-                  }
+                  ${noteCount > 0 ? `<span class="absolute -top-1 -left-1 min-w-[16px] h-4 px-1 rounded-full bg-[#B08D57] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">${noteCount}</span>` : ""}
                 </button>
-                <button
-                  type="button"
-                  data-action-edit="${lead.id}"
-                  class="btn-ghost w-8 h-8 rounded-lg flex items-center justify-center"
-                  title="تعديل بيانات العميل"
-                >
+                <button type="button" data-action-edit="${lead.id}" class="btn-ghost w-8 h-8 rounded-lg flex items-center justify-center" title="تعديل بيانات العميل">
                   <i data-lucide="pencil" class="w-3.5 h-3.5"></i>
                 </button>
-                <button
-                  type="button"
-                  data-action-delete="${lead.id}"
-                  class="btn-ghost w-8 h-8 rounded-lg flex items-center justify-center hover:border-red-500/50 hover:text-red-600 dark:hover:text-red-400"
-                  title="حذف العميل"
-                >
-                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                </button>
+                ${
+                  admin
+                    ? `<button type="button" data-action-delete="${lead.id}" class="btn-ghost w-8 h-8 rounded-lg flex items-center justify-center hover:border-red-500/50 hover:text-red-600 dark:hover:text-red-400" title="حذف العميل">
+                         <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                       </button>`
+                    : ""
+                }
               </div>
             </td>
           </tr>
@@ -1105,14 +942,12 @@
     refreshIcons();
   }
 
-  // ==================== KANBAN DRAG & DROP BOARD ====================
   function renderKanbanBoard(list) {
     const board = document.getElementById("kanbanBoard");
 
     board.innerHTML = STAGES.map((stage) => {
       const colLeads = list.filter((l) => l.stage === stage.id);
       const colVolume = colLeads.reduce((sum, l) => sum + (Number(l.budget) || 0), 0);
-
       const cardsHtml =
         colLeads.length === 0
           ? `<div class="text-[11px] text-muted text-center py-8 border border-dashed border-theme rounded-xl">اسحب عميلاً هنا</div>`
@@ -1122,11 +957,7 @@
                 const overdue = isLeadOverdue(lead);
                 const today = isLeadToday(lead);
                 return `
-                  <div
-                    class="kanban-card ${overdue ? "card-overdue" : ""}"
-                    draggable="true"
-                    data-kanban-card="${lead.id}"
-                  >
+                  <div class="kanban-card ${overdue ? "card-overdue" : ""}" draggable="true" data-kanban-card="${lead.id}">
                     <div class="flex items-start justify-between gap-2 mb-1.5">
                       <h4 class="font-bold text-xs leading-snug">${escapeHtml(lead.name)}</h4>
                       <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold shrink-0 ${pri.classes}">${pri.label}</span>
@@ -1145,7 +976,7 @@
                       <button type="button" data-wa-picker="${lead.id}" class="btn-whatsapp w-6 h-6 rounded flex items-center justify-center" title="واتساب">
                         <i data-lucide="message-circle" class="w-3 h-3"></i>
                       </button>
-                      <button type="button" data-action-note="${lead.id}" class="btn-ghost w-6 h-6 rounded flex items-center justify-center" title="الملاحظات">
+                      <button type="button" data-action-note="${lead.id}" class="btn-ghost w-6 h-6 rounded flex items-center justify-center" title="السجل">
                         <i data-lucide="history" class="w-3 h-3 text-[#B08D57]"></i>
                       </button>
                       <button type="button" data-action-edit="${lead.id}" class="btn-ghost w-6 h-6 rounded flex items-center justify-center" title="تعديل">
@@ -1167,14 +998,11 @@
             </div>
             <span class="text-[10px] text-muted font-bold tabular-nums shrink-0">${colVolume > 0 ? formatCompactEGP(colVolume) : ""}</span>
           </div>
-          <div class="kanban-dropzone">
-            ${cardsHtml}
-          </div>
+          <div class="kanban-dropzone">${cardsHtml}</div>
         </div>
       `;
     }).join("");
 
-    // Bind HTML5 Drag & Drop events
     board.querySelectorAll("[data-kanban-card]").forEach((card) => {
       card.addEventListener("dragstart", (e) => {
         draggedLeadId = card.dataset.kanbanCard;
@@ -1192,39 +1020,30 @@
     board.querySelectorAll(".kanban-column").forEach((col) => {
       col.addEventListener("dragover", (e) => {
         e.preventDefault();
-        e.dataTransfer.dropEffect = "move";
         col.classList.add("drag-over");
       });
       col.addEventListener("dragleave", (e) => {
-        if (!col.contains(e.relatedTarget)) {
-          col.classList.remove("drag-over");
-        }
+        if (!col.contains(e.relatedTarget)) col.classList.remove("drag-over");
       });
       col.addEventListener("drop", (e) => {
         e.preventDefault();
         col.classList.remove("drag-over");
         const id = e.dataTransfer.getData("text/plain") || draggedLeadId;
         const targetStage = col.dataset.kanbanStage;
-        if (id && targetStage) {
-          handleStageChange(id, targetStage);
-        }
+        if (id && targetStage) handleStageChange(id, targetStage);
       });
     });
 
     refreshIcons();
   }
 
-  // ==================== OVERDUE ALERTS TAB ====================
+  // ==================== OVERDUE TAB ====================
   function renderOverdueTab() {
     const container = document.getElementById("overdueListContainer");
     const emptyState = document.getElementById("overdueEmptyState");
 
     const list = state.leads
-      .filter((lead) => {
-        if (!isLeadOverdue(lead)) return false;
-        if (filters.overdueTabRep !== "all" && lead.repId !== filters.overdueTabRep) return false;
-        return true;
-      })
+      .filter((lead) => isLeadOverdue(lead) && (filters.overdueTabRep === "all" || lead.repId === filters.overdueTabRep))
       .sort((a, b) => (a.nextFollowUp || "").localeCompare(b.nextFollowUp || ""));
 
     if (list.length === 0) {
@@ -1234,16 +1053,12 @@
     }
 
     emptyState.classList.add("hidden");
-
     container.innerHTML = list
       .map((lead) => {
         const daysOverdue = Math.abs(getDaysDiffFromToday(lead.nextFollowUp) || 0);
         const stage = getStageMeta(lead.stage);
         const latestNote = lead.notes && lead.notes.length > 0 ? lead.notes[lead.notes.length - 1].text : "لا توجد ملاحظات مسجلة بعد.";
-
-        const stageOptions = STAGES.map(
-          (s) => `<option value="${s.id}" ${s.id === lead.stage ? "selected" : ""}>${s.label}</option>`
-        ).join("");
+        const stageOptions = STAGES.map((s) => `<option value="${s.id}" ${s.id === lead.stage ? "selected" : ""}>${s.label}</option>`).join("");
 
         return `
           <div class="surface-card rounded-2xl p-4 sm:p-5 border-r-4 border-r-red-600 flex flex-col justify-between gap-3.5">
@@ -1257,10 +1072,8 @@
                 </div>
                 <div class="text-xs text-muted mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
                   <span dir="ltr" class="tabular-nums font-semibold text-secondary">${escapeHtml(lead.phone)}</span>
-                  <span>•</span>
-                  <span>${escapeHtml(lead.area)}</span>
-                  <span>•</span>
-                  <span class="font-bold text-[#B08D57]">${escapeHtml(getRepName(lead.repId))}</span>
+                  <span>•</span><span>${escapeHtml(lead.area)}</span>
+                  <span>•</span><span class="font-bold text-[#B08D57]">${escapeHtml(getRepName(lead.repId))}</span>
                 </div>
               </div>
               <span class="text-xs font-bold tabular-nums shrink-0">${lead.budget ? formatCompactEGP(lead.budget) : ""}</span>
@@ -1270,7 +1083,6 @@
               <span class="font-bold text-primary">آخر تحديث:</span> ${escapeHtml(latestNote)}
             </div>
 
-            <!-- Quick Reschedule Pills -->
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="flex items-center gap-1.5">
                 <span class="text-[11px] font-bold text-muted">تأجيل سريع:</span>
@@ -1282,26 +1094,13 @@
             </div>
 
             <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-theme">
-              <select class="stage-select ${stage.cssClass}" data-inline-stage="${lead.id}">
-                ${stageOptions}
-              </select>
-
+              <select class="stage-select ${stage.cssClass}" data-inline-stage="${lead.id}">${stageOptions}</select>
               <div class="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  data-wa-picker="${lead.id}"
-                  class="btn-whatsapp h-8 px-3 rounded-lg flex items-center gap-1.5 text-xs font-bold"
-                >
-                  <i data-lucide="message-circle" class="w-3.5 h-3.5"></i>
-                  <span>قوالب واتساب</span>
+                <button type="button" data-wa-picker="${lead.id}" class="btn-whatsapp h-8 px-3 rounded-lg flex items-center gap-1.5 text-xs font-bold">
+                  <i data-lucide="message-circle" class="w-3.5 h-3.5"></i><span>قوالب واتساب</span>
                 </button>
-                <button
-                  type="button"
-                  data-action-note="${lead.id}"
-                  class="btn-bronze h-8 px-3 rounded-lg text-xs font-bold flex items-center gap-1"
-                >
-                  <i data-lucide="history" class="w-3.5 h-3.5"></i>
-                  <span>السجل</span>
+                <button type="button" data-action-note="${lead.id}" class="btn-bronze h-8 px-3 rounded-lg text-xs font-bold flex items-center gap-1">
+                  <i data-lucide="history" class="w-3.5 h-3.5"></i><span>السجل</span>
                 </button>
               </div>
             </div>
@@ -1309,15 +1108,14 @@
         `;
       })
       .join("");
-
     refreshIcons();
   }
 
-  // ==================== ANALYTICS & CHARTS ====================
+  // ==================== ANALYTICS & LEADERBOARD (ADMIN ONLY) ====================
   function computeRepStats() {
-    return state.reps
-      .map((rep) => {
-        const repLeads = state.leads.filter((l) => l.repId === rep.id);
+    return state.profiles
+      .map((profile) => {
+        const repLeads = state.leads.filter((l) => l.repId === profile.id);
         const total = repLeads.length;
         const active = repLeads.filter((l) => !isLeadClosed(l)).length;
         const meetings = repLeads.filter((l) => l.stage === "meeting").length;
@@ -1326,27 +1124,22 @@
         const won = wonLeads.length;
         const volume = wonLeads.reduce((sum, l) => sum + (Number(l.budget) || 0), 0);
         const conv = total > 0 ? (won / total) * 100 : 0;
-        return { rep, total, active, meetings, overdue, won, volume, conv };
+        return { profile, total, active, meetings, overdue, won, volume, conv };
       })
-      .sort((a, b) => {
-        if (b.won !== a.won) return b.won - a.won;
-        if (b.conv !== a.conv) return b.conv - a.conv;
-        return b.total - a.total;
-      });
+      .sort((a, b) => (b.won !== a.won ? b.won - a.won : b.conv !== a.conv ? b.conv - a.conv : b.total - a.total));
   }
 
   function renderLeaderboard() {
     const tbody = document.getElementById("leaderboardTableBody");
     const stats = computeRepStats();
-
     if (stats.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="10" class="px-4 py-8 text-center text-muted text-xs">لا يوجد مندوبين مسجلين حالياً.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="10" class="px-4 py-8 text-center text-muted text-xs">لا يوجد مستخدمين مسجلين حالياً.</td></tr>`;
       return;
     }
 
     tbody.innerHTML = stats
       .map((row, idx) => {
-        const isActive = row.rep.is_active !== false;
+        const isActive = row.profile.is_active !== false;
         const rankBadge =
           idx === 0
             ? `<span class="w-7 h-7 rounded-full inline-flex items-center justify-center bg-[#F39C12]/20 text-[#B45309] dark:text-[#FBBF24] font-extrabold text-xs">1</span>`
@@ -1357,20 +1150,14 @@
             : `<span class="text-xs font-bold text-muted tabular-nums">${idx + 1}</span>`;
 
         return `
-          <tr class="${isActive ? "" : "opacity-70"}">
+          <tr class="${isActive ? "" : "opacity-65"}">
             <td class="px-4 py-3.5 text-center">${rankBadge}</td>
             <td class="px-4 py-3.5 font-bold whitespace-nowrap">
-              ${escapeHtml(row.rep.name)}
+              ${escapeHtml(row.profile.full_name)}
               ${!isActive ? '<span class="mr-1.5 text-[10px] px-1.5 py-0.5 rounded bg-zinc-500/15 text-muted">موقوف</span>' : ""}
             </td>
             <td class="px-4 py-3.5 text-center">
-              <button
-                type="button"
-                class="switch-track ${isActive ? "active" : ""}"
-                data-toggle-rep-active="${row.rep.id}"
-                title="${isActive ? "إيقاف المندوب من التوزيع التلقائي" : "تفعيل المندوب في التوزيع التلقائي"}"
-                aria-label="تبديل حالة التفعيل"
-              >
+              <button type="button" class="switch-track ${isActive ? "active" : ""}" data-toggle-rep-active="${row.profile.id}" title="تفعيل / إيقاف">
                 <span class="switch-thumb"></span>
               </button>
             </td>
@@ -1395,7 +1182,7 @@
   }
 
   function renderCharts() {
-    if (!window.Chart) return;
+    if (!window.Chart || !isAdmin()) return;
     const isDark = document.documentElement.classList.contains("dark");
     const textColor = isDark ? "#e5e0d8" : "#27272a";
     const gridColor = isDark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)";
@@ -1403,14 +1190,13 @@
     Chart.defaults.font.family = "Cairo, sans-serif";
     Chart.defaults.color = textColor;
 
-    // 1. Rep Performance Bar Chart
     const repStats = computeRepStats();
     const barCtx = document.getElementById("repPerformanceChart");
     if (repChartInstance) repChartInstance.destroy();
     repChartInstance = new Chart(barCtx, {
       type: "bar",
       data: {
-        labels: repStats.map((r) => r.rep.name),
+        labels: repStats.map((r) => r.profile.full_name),
         datasets: [
           {
             label: "إجمالي العملاء",
@@ -1431,18 +1217,11 @@
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: {
-          legend: { position: "top", align: "start", labels: { usePointStyle: true, boxWidth: 10, padding: 16 } },
-          tooltip: { rtl: true, textDirection: "rtl", padding: 10 },
-        },
-        scales: {
-          x: { grid: { display: false }, ticks: { color: textColor, font: { weight: "600" } } },
-          y: { beginAtZero: true, grid: { color: gridColor }, ticks: { stepSize: 1, precision: 0, color: textColor } },
-        },
+        plugins: { legend: { position: "top", align: "start", labels: { usePointStyle: true, boxWidth: 10, padding: 16 } }, tooltip: { rtl: true, textDirection: "rtl" } },
+        scales: { x: { grid: { display: false }, ticks: { color: textColor } }, y: { beginAtZero: true, grid: { color: gridColor }, ticks: { stepSize: 1, precision: 0, color: textColor } } },
       },
     });
 
-    // 2. Doughnut Chart: Area / Source
     const counts = {};
     state.leads.forEach((l) => {
       const key = chartDistMode === "area" ? (l.area || "غير محدد").trim() : (l.source || "غير محدد").trim();
@@ -1457,28 +1236,11 @@
       type: "doughnut",
       data: {
         labels: entries.length ? entries.map((e) => e[0]) : ["لا توجد بيانات"],
-        datasets: [
-          {
-            data: entries.length ? entries.map((e) => e[1]) : [1],
-            backgroundColor: entries.length ? palette.slice(0, entries.length) : ["#9ca3af"],
-            borderWidth: 2,
-            borderColor: isDark ? "#1a1816" : "#ffffff",
-            hoverOffset: 6,
-          },
-        ],
+        datasets: [{ data: entries.length ? entries.map((e) => e[1]) : [1], backgroundColor: entries.length ? palette.slice(0, entries.length) : ["#9ca3af"], borderWidth: 2, borderColor: isDark ? "#1a1816" : "#ffffff" }],
       },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        cutout: "62%",
-        plugins: {
-          legend: { position: "bottom", labels: { usePointStyle: true, boxWidth: 10, padding: 12, color: textColor, font: { size: 11 } } },
-          tooltip: { rtl: true, textDirection: "rtl" },
-        },
-      },
+      options: { responsive: true, maintainAspectRatio: false, cutout: "62%", plugins: { legend: { position: "bottom", labels: { usePointStyle: true, boxWidth: 10, padding: 12, color: textColor, font: { size: 11 } } }, tooltip: { rtl: true, textDirection: "rtl" } } },
     });
 
-    // 3. Area Distribution Horizontal/Vertical Bar Chart
     const areaMap = {};
     state.leads.forEach((l) => {
       const a = (l.area || "غير محدد").trim();
@@ -1495,61 +1257,309 @@
       data: {
         labels: areaEntries.map((e) => e[0]),
         datasets: [
-          {
-            label: "إجمالي العملاء",
-            data: areaEntries.map((e) => e[1].total),
-            backgroundColor: isDark ? "rgba(245, 166, 35, 0.8)" : "rgba(243, 156, 18, 0.8)",
-            borderRadius: 6,
-            maxBarThickness: 40,
-          },
-          {
-            label: "تم التعاقد",
-            data: areaEntries.map((e) => e[1].won),
-            backgroundColor: isDark ? "rgba(52, 211, 153, 0.85)" : "rgba(5, 150, 105, 0.85)",
-            borderRadius: 6,
-            maxBarThickness: 40,
-          },
+          { label: "إجمالي العملاء", data: areaEntries.map((e) => e[1].total), backgroundColor: isDark ? "rgba(245, 166, 35, 0.8)" : "rgba(243, 156, 18, 0.8)", borderRadius: 6, maxBarThickness: 40 },
+          { label: "تم التعاقد", data: areaEntries.map((e) => e[1].won), backgroundColor: isDark ? "rgba(52, 211, 153, 0.85)" : "rgba(5, 150, 105, 0.85)", borderRadius: 6, maxBarThickness: 40 },
         ],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: {
-          legend: { position: "top", align: "start", labels: { usePointStyle: true, boxWidth: 10, padding: 14 } },
-          tooltip: { rtl: true, textDirection: "rtl" },
-        },
-        scales: {
-          x: { grid: { display: false }, ticks: { color: textColor, font: { weight: "600" } } },
-          y: { beginAtZero: true, grid: { color: gridColor }, ticks: { stepSize: 1, precision: 0, color: textColor } },
-        },
+        plugins: { legend: { position: "top", align: "start", labels: { usePointStyle: true, boxWidth: 10, padding: 14 } }, tooltip: { rtl: true, textDirection: "rtl" } },
+        scales: { x: { grid: { display: false }, ticks: { color: textColor } }, y: { beginAtZero: true, grid: { color: gridColor }, ticks: { stepSize: 1, precision: 0, color: textColor } } },
       },
     });
   }
 
-  function renderAnalyticsTab() {
-    renderLeaderboard();
-    renderCharts();
+  // ==================== ADMIN USERS MANAGEMENT TAB (`public.profiles`) ====================
+  function renderUsersTab() {
+    if (!isAdmin()) return;
+
+    const total = state.profiles.length;
+    const active = state.profiles.filter((p) => p.is_active !== false).length;
+    const admins = state.profiles.filter((p) => p.role === "admin").length;
+    const inactive = total - active;
+
+    document.getElementById("usersStatTotal").textContent = total.toLocaleString("ar-EG");
+    document.getElementById("usersStatActive").textContent = active.toLocaleString("ar-EG");
+    document.getElementById("usersStatAdmins").textContent = admins.toLocaleString("ar-EG");
+    document.getElementById("usersStatInactive").textContent = inactive.toLocaleString("ar-EG");
+
+    const tbody = document.getElementById("usersTableBody");
+    if (state.profiles.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" class="px-4 py-10 text-center text-xs text-muted">لا يوجد مستخدمين في جدول profiles.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = state.profiles
+      .map((p) => {
+        const isMe = p.id === currentProfile?.id;
+        const isActive = p.is_active !== false;
+        const leadsCount = state.leads.filter((l) => l.repId === p.id).length;
+
+        return `
+          <tr class="${isActive ? "" : "opacity-70"}">
+            <td class="px-4 py-3 whitespace-nowrap">
+              <div class="font-bold text-sm flex items-center gap-2">
+                <span>${escapeHtml(p.full_name)}</span>
+                ${isMe ? '<span class="px-1.5 py-0.5 rounded bg-[#B08D57]/15 text-[#B08D57] text-[10px] font-bold">أنت</span>' : ""}
+              </div>
+              <div class="text-[11px] text-muted tabular-nums">${leadsCount} عميل مسند</div>
+            </td>
+            <td class="px-4 py-3 whitespace-nowrap text-xs text-secondary" dir="ltr" style="text-align:right;">
+              ${escapeHtml(p.email || "—")}
+            </td>
+            <td class="px-4 py-3 text-center whitespace-nowrap">
+              <select
+                class="input-field h-8 px-2.5 rounded-lg text-xs font-bold"
+                data-user-role-select="${p.id}"
+                ${isMe ? "disabled title='لا يمكنك تغيير صلاحيتك الحالية'" : ""}
+              >
+                <option value="sales" ${p.role === "sales" ? "selected" : ""}>مندوب (sales)</option>
+                <option value="admin" ${p.role === "admin" ? "selected" : ""}>مدير (admin)</option>
+              </select>
+            </td>
+            <td class="px-4 py-3 text-center whitespace-nowrap">
+              <div class="inline-flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min="0"
+                  step="100000"
+                  value="${Number(p.monthly_target) || 0}"
+                  data-user-target-input="${p.id}"
+                  class="input-field w-28 h-8 px-2 rounded-lg text-xs font-bold tabular-nums text-center"
+                />
+                <button
+                  type="button"
+                  data-save-user-target="${p.id}"
+                  class="btn-ghost h-8 px-2 rounded-lg text-[11px] font-bold hover:border-[#B08D57] hover:text-[#B08D57]"
+                  title="حفظ الهدف الشهري"
+                >
+                  حفظ
+                </button>
+              </div>
+            </td>
+            <td class="px-4 py-3 text-center whitespace-nowrap">
+              ${
+                isActive
+                  ? '<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">نشط</span>'
+                  : '<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-red-500/15 text-red-700 dark:text-red-300">موقوف</span>'
+              }
+            </td>
+            <td class="px-4 py-3 text-center whitespace-nowrap">
+              <button
+                type="button"
+                class="switch-track ${isActive ? "active" : ""}"
+                data-toggle-rep-active="${p.id}"
+                ${isMe ? "disabled style='opacity:0.45;cursor:not-allowed;' title='لا يمكنك إيقاف حسابك الحالي'" : "title='تفعيل / إيقاف الحساب'"}
+              >
+                <span class="switch-thumb"></span>
+              </button>
+            </td>
+            <td class="px-4 py-3 text-center whitespace-nowrap">
+              <button
+                type="button"
+                data-remove-rep="${p.id}"
+                ${isMe ? "disabled class='opacity-30 cursor-not-allowed w-8 h-8 rounded-lg inline-flex items-center justify-center'" : "class='btn-ghost w-8 h-8 rounded-lg inline-flex items-center justify-center hover:text-red-600 hover:border-red-500/40'"}
+                title="${isMe ? "لا يمكنك حذف حسابك" : "حذف المستخدم من profiles"}"
+              >
+                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+              </button>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+    refreshIcons();
   }
 
-  // ==================== FULL RENDER ====================
+  async function handleUpdateUserRole(profileId, newRole) {
+    if (!isAdmin() || !supabaseClient) return;
+    const p = getProfileById(profileId);
+    if (!p || p.role === newRole) return;
+    try {
+      const { error } = await supabaseClient.from("profiles").update({ role: newRole }).eq("id", profileId);
+      if (error) throw error;
+      p.role = newRole;
+      renderUsersTab();
+      showToast(`تم تحديث صلاحية «${p.full_name}» إلى ${newRole === "admin" ? "مدير (admin)" : "مندوب (sales)"}.`);
+    } catch (err) {
+      showToast(`تعذّر تحديث الصلاحية: ${err.message}`, "error");
+      renderUsersTab();
+    }
+  }
+
+  async function handleUpdateUserTarget(profileId, btnEl) {
+    if (!isAdmin() || !supabaseClient) return;
+    const input = document.querySelector(`[data-user-target-input="${profileId}"]`);
+    if (!input) return;
+    const newTarget = Math.max(0, Number(input.value) || 0);
+    const p = getProfileById(profileId);
+    if (!p) return;
+
+    await withButtonLoading(btnEl, async () => {
+      const { error } = await supabaseClient.from("profiles").update({ monthly_target: newTarget }).eq("id", profileId);
+      if (error) {
+        showToast(`تعذّر حفظ الهدف: ${error.message}`, "error");
+        return;
+      }
+      p.monthly_target = newTarget;
+      showToast(`تم حفظ الهدف الشهري لـ «${p.full_name}».`);
+    }, "...");
+  }
+
+  async function toggleRepActive(profileId) {
+    if (!isAdmin() || !supabaseClient) return;
+    if (profileId === currentProfile?.id) {
+      showToast("لا يمكنك إيقاف حسابك الحالي.", "error");
+      return;
+    }
+    const p = getProfileById(profileId);
+    if (!p) return;
+    const nextVal = p.is_active === false;
+
+    try {
+      const { error } = await supabaseClient.from("profiles").update({ is_active: nextVal }).eq("id", profileId);
+      if (error) throw error;
+      p.is_active = nextVal;
+      renderAll();
+      showToast(nextVal ? `تم تفعيل حساب «${p.full_name}».` : `تم إيقاف حساب «${p.full_name}» واستبعاده من Round-Robin.`, "info");
+    } catch (err) {
+      showToast(`تعذّر التحديث: ${err.message}`, "error");
+    }
+  }
+
+  async function handleRemoveProfile(profileId) {
+    if (!isAdmin() || !supabaseClient) return;
+    if (profileId === currentProfile?.id) return;
+    const p = getProfileById(profileId);
+    if (!p) return;
+
+    const assignedCount = state.leads.filter((l) => l.repId === profileId).length;
+    if (!confirm(`هل أنت متأكد من حذف ملف «${p.full_name}» من جدول profiles؟${assignedCount > 0 ? ` (سيتم نقل ${assignedCount} عميل لأول مندوب متاح)` : ""}`)) {
+      return;
+    }
+
+    try {
+      const remaining = state.profiles.filter((x) => x.id !== profileId);
+      const fallbackId = remaining.find((x) => x.is_active !== false)?.id || remaining[0]?.id || null;
+
+      if (assignedCount > 0 && fallbackId) {
+        await supabaseClient.from("leads").update({ rep_id: fallbackId }).eq("rep_id", profileId);
+      }
+      const { error } = await supabaseClient.from("profiles").delete().eq("id", profileId);
+      if (error) throw error;
+
+      await loadAllDataFromSupabase(true);
+      showToast(`تم حذف ملف «${p.full_name}».`, "info");
+    } catch (err) {
+      showToast(`تعذّر الحذف: ${err.message}`, "error");
+    }
+  }
+
+  // Create new user via SECONDARY temporary Supabase client with persistSession: false
+  async function handleAddUserSubmit(e) {
+    e.preventDefault();
+    if (!isAdmin()) return;
+
+    const errBox = document.getElementById("addUserErrorBox");
+    errBox.classList.add("hidden");
+
+    const cfg = getSupabaseConfig();
+    if (!cfg || !cfg.url || !cfg.key) {
+      errBox.textContent = "بيانات اتصال Supabase غير موجودة.";
+      errBox.classList.remove("hidden");
+      return;
+    }
+
+    const fullName = document.getElementById("newUserFullName").value.trim();
+    const email = document.getElementById("newUserEmail").value.trim();
+    const password = document.getElementById("newUserPassword").value;
+    const role = document.getElementById("newUserRole").value === "admin" ? "admin" : "sales";
+    const monthlyTarget = Math.max(0, Number(document.getElementById("newUserTarget").value) || 0);
+    const btn = document.getElementById("addUserSubmitBtn");
+
+    await withButtonLoading(btn, async () => {
+      try {
+        // Secondary temporary client so the Admin session is NEVER overwritten
+        const tempClient = window.supabase.createClient(cfg.url, cfg.key, {
+          auth: {
+            persistSession: false,
+            autoRefreshToken: false,
+            detectSessionInUrl: false,
+          },
+        });
+
+        const { data: signUpData, error: signUpErr } = await tempClient.auth.signUp({
+          email,
+          password,
+          options: { data: { full_name: fullName } },
+        });
+
+        if (signUpErr) throw signUpErr;
+
+        const newUserId = signUpData?.user?.id;
+        if (!newUserId) {
+          throw new Error("تم الطلب لكن لم يُرجع الخادم معرف المستخدم. تحقق من إعدادات Confirm email.");
+        }
+
+        // Upsert/update profile with role & monthly_target using Admin's authenticated client
+        const { error: profileErr } = await supabaseClient.from("profiles").upsert({
+          id: newUserId,
+          full_name: fullName,
+          email,
+          role,
+          monthly_target: monthlyTarget,
+          is_active: true,
+        });
+        if (profileErr) {
+          console.warn("Profile upsert warning:", profileErr);
+          throw new Error(`تم إنشاء حساب Auth لكن تعذّر تحديث profiles: ${profileErr.message}`);
+        }
+
+        document.getElementById("addUserForm").reset();
+        closeModal("addUserModal");
+        await loadAllDataFromSupabase(true);
+        showToast(`تم إنشاء حساب «${fullName}» بنجاح! تأكد من تعطيل Confirm email في Supabase Auth للدخول الفوري.`);
+      } catch (err) {
+        console.error("Create user error:", err);
+        errBox.textContent = err.message || "تعذّر إنشاء المستخدم.";
+        errBox.classList.remove("hidden");
+      }
+    }, "جاري الإنشاء...");
+  }
+
+  // ==================== FULL RENDER & TABS ====================
   function renderAll() {
     populateDynamicSelects();
     renderKPIs();
     renderLeadsSection();
     renderOverdueTab();
-    if (activeTab === "analytics") renderAnalyticsTab();
+    if (activeTab === "analytics" && isAdmin()) {
+      renderLeaderboard();
+      renderCharts();
+    }
+    if (activeTab === "users" && isAdmin()) {
+      renderUsersTab();
+    }
   }
 
-  // ==================== TAB SWITCHING ====================
   function switchTab(tabName) {
+    if ((tabName === "analytics" || tabName === "users") && !isAdmin()) {
+      showToast("هذا القسم متاح لمدير الفريق فقط.", "error");
+      tabName = "overview";
+    }
     activeTab = tabName;
     document.querySelectorAll(".tab-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === tabName));
     document.getElementById("tab-overview").classList.toggle("hidden", tabName !== "overview");
     document.getElementById("tab-overdue").classList.toggle("hidden", tabName !== "overdue");
     document.getElementById("tab-analytics").classList.toggle("hidden", tabName !== "analytics");
+    document.getElementById("tab-users").classList.toggle("hidden", tabName !== "users");
 
     if (tabName === "overdue") renderOverdueTab();
-    else if (tabName === "analytics") renderAnalyticsTab();
+    else if (tabName === "analytics") {
+      renderLeaderboard();
+      renderCharts();
+    } else if (tabName === "users") renderUsersTab();
     else renderLeadsSection();
     refreshIcons();
   }
@@ -1558,20 +1568,13 @@
   function openWaPopover(leadId, triggerBtn) {
     const lead = state.leads.find((l) => l.id === leadId);
     if (!lead) return;
-    currentWaLeadId = leadId;
-
     const popover = document.getElementById("waTemplatePopover");
     const list = document.getElementById("waTemplateList");
 
     list.innerHTML = WHATSAPP_TEMPLATES.map(
       (tpl) => `
-        <a
-          href="${buildWhatsAppUrlFromTemplate(lead, tpl)}"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="flex items-start gap-2.5 p-2 rounded-lg hover:bg-black/5 dark:hover:bg-white/5 transition"
-          data-wa-template-link="1"
-        >
+        <a href="${buildWhatsAppUrlFromTemplate(lead, tpl)}" target="_blank" rel="noopener noreferrer"
+           class="flex items-start gap-2.5 p-2 rounded-lg hover:bg-black/5 dark:hover:bg-white/5 transition" data-wa-template-link="1">
           <div class="w-7 h-7 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 mt-0.5">
             <i data-lucide="${tpl.icon}" class="w-3.5 h-3.5"></i>
           </div>
@@ -1585,26 +1588,21 @@
 
     popover.classList.remove("hidden");
     refreshIcons();
-
     const rect = triggerBtn.getBoundingClientRect();
-    const popWidth = 260;
     let left = rect.left;
-    if (left + popWidth > window.innerWidth - 12) left = window.innerWidth - popWidth - 12;
+    if (left + 260 > window.innerWidth - 12) left = window.innerWidth - 272;
     if (left < 12) left = 12;
-
     let top = rect.bottom + 6;
     if (top + 220 > window.innerHeight) top = Math.max(12, rect.top - 210);
-
     popover.style.left = `${left}px`;
     popover.style.top = `${top}px`;
   }
 
   function closeWaPopover() {
     document.getElementById("waTemplatePopover").classList.add("hidden");
-    currentWaLeadId = null;
   }
 
-  // ==================== LEAD CRUD + DUPLICATE PREVENTION ====================
+  // ==================== LEAD CRUD ====================
   function updateDuplicatePhoneWarningUI() {
     const phoneInput = document.getElementById("leadPhone").value;
     const editingId = document.getElementById("leadId").value || null;
@@ -1616,17 +1614,13 @@
     if (norm && phoneInput.trim() !== "") {
       hint.classList.remove("hidden");
       hint.textContent = `الرقم الموحّد: ${norm}`;
-    } else {
-      hint.classList.add("hidden");
-    }
+    } else hint.classList.add("hidden");
 
     const dup = findDuplicateLeadByPhone(phoneInput, editingId);
     if (dup) {
       warning.classList.remove("hidden");
-      details.textContent = `هذا الرقم مسجل بالفعل للعميل «${dup.name}» والمسند إلى المندوب «${getRepName(dup.repId)}» (المرحلة: ${getStageMeta(dup.stage).label}).`;
-    } else {
-      warning.classList.add("hidden");
-    }
+      details.textContent = `هذا الرقم مسجل بالفعل للعميل «${dup.name}» والمسند إلى «${getRepName(dup.repId)}» (المرحلة: ${getStageMeta(dup.stage).label}).`;
+    } else warning.classList.add("hidden");
     refreshIcons();
     return dup;
   }
@@ -1636,14 +1630,13 @@
     document.getElementById("leadId").value = "";
     document.getElementById("duplicatePhoneWarning").classList.add("hidden");
     document.getElementById("normalizedPhoneHint").classList.add("hidden");
-    document.getElementById("leadModalTitle").innerHTML =
-      `<i data-lucide="user-plus" class="w-5 h-5 text-[#B08D57]"></i><span>إضافة عميل جديد</span>`;
+    document.getElementById("leadModalTitle").innerHTML = `<i data-lucide="user-plus" class="w-5 h-5 text-[#B08D57]"></i><span>إضافة عميل جديد</span>`;
     document.getElementById("initialNoteGroup").classList.remove("hidden");
     document.getElementById("leadNextFollowUp").value = addDaysISO(1);
     document.getElementById("leadStage").value = "new";
     document.getElementById("leadPriority").value = "medium";
-    const rrRep = getNextRoundRobinRepId();
-    if (rrRep) document.getElementById("leadRep").value = rrRep;
+    const defaultRep = isAdmin() ? getNextRoundRobinRepId() : currentProfile?.id;
+    if (defaultRep) document.getElementById("leadRep").value = defaultRep;
     openModal("leadModal");
   }
 
@@ -1660,27 +1653,23 @@
     document.getElementById("leadPriority").value = lead.priority || "medium";
     document.getElementById("leadNextFollowUp").value = lead.nextFollowUp || "";
     document.getElementById("leadSource").value = lead.source || "إعلانات فيسبوك";
-    document.getElementById("leadInitialNote").value = "";
     document.getElementById("initialNoteGroup").classList.add("hidden");
-    document.getElementById("leadModalTitle").innerHTML =
-      `<i data-lucide="pencil" class="w-5 h-5 text-[#B08D57]"></i><span>تعديل بيانات العميل</span>`;
+    document.getElementById("leadModalTitle").innerHTML = `<i data-lucide="pencil" class="w-5 h-5 text-[#B08D57]"></i><span>تعديل بيانات العميل</span>`;
     updateDuplicatePhoneWarningUI();
     openModal("leadModal");
   }
 
   async function handleSaveLead(e) {
     e.preventDefault();
-    const submitBtn = document.getElementById("saveLeadSubmitBtn");
+    const btn = document.getElementById("saveLeadSubmitBtn");
     const id = document.getElementById("leadId").value;
-    const rawPhone = document.getElementById("leadPhone").value.trim();
-    const normalizedPhone = normalizeEgyptianPhone(rawPhone);
+    const normalizedPhone = normalizeEgyptianPhone(document.getElementById("leadPhone").value.trim());
 
     if (!normalizedPhone || normalizedPhone.length < 10) {
-      showToast("يرجى إدخال رقم هاتف مصري صحيح (مثال: 01012345678).", "error");
+      showToast("يرجى إدخال رقم هاتف مصري صحيح (01xxxxxxxxx).", "error");
       return;
     }
 
-    // Duplicate prevention
     const dup = findDuplicateLeadByPhone(normalizedPhone, id || null);
     if (dup) {
       updateDuplicatePhoneWarningUI();
@@ -1700,109 +1689,80 @@
       source: document.getElementById("leadSource").value,
     };
 
-    if (!payload.name || !payload.area) {
-      showToast("يرجى إدخال الاسم والمنطقة.", "error");
-      return;
-    }
+    await withButtonLoading(btn, async () => {
+      try {
+        if (id) {
+          const prev = state.leads.find((l) => l.id === id);
+          if (!prev) return;
 
-    await withButtonLoading(submitBtn, async () => {
-      if (id) {
-        const idx = state.leads.findIndex((l) => l.id === id);
-        if (idx !== -1) {
-          const prev = state.leads[idx];
-          const updated = { ...prev, ...payload };
-          state.leads[idx] = updated;
+          await cloudUpdateLead(id, {
+            name: payload.name,
+            phone: payload.phone,
+            area: payload.area,
+            budget: payload.budget,
+            stage: payload.stage,
+            rep_id: payload.repId || null,
+            priority: payload.priority,
+            source: payload.source,
+            next_follow_up: payload.nextFollowUp || null,
+          });
 
-          // Automatic Audit Trail logs
           if (prev.stage !== payload.stage) {
-            recordNote(
-              updated,
-              `تم تغيير الحالة من «${getStageMeta(prev.stage).label}» إلى «${getStageMeta(payload.stage).label}» بواسطة ${CURRENT_ACTOR}`,
-              "system"
-            );
+            recordNoteLocalAndCloud(prev, `تم تغيير الحالة من «${getStageMeta(prev.stage).label}» إلى «${getStageMeta(payload.stage).label}» بواسطة ${currentActorName()}`, "system");
           }
           if (prev.repId !== payload.repId) {
-            recordNote(
-              updated,
-              `تم تحويل العميل من «${getRepName(prev.repId)}» إلى «${getRepName(payload.repId)}» بواسطة ${CURRENT_ACTOR}`,
-              "system"
-            );
+            recordNoteLocalAndCloud(prev, `تم تحويل العميل من «${getRepName(prev.repId)}» إلى «${getRepName(payload.repId)}» بواسطة ${currentActorName()}`, "system");
           }
           if ((prev.nextFollowUp || "") !== (payload.nextFollowUp || "")) {
-            recordNote(
-              updated,
-              `تم تحديث موعد المتابعة القادمة إلى ${formatDateArabic(payload.nextFollowUp)} بواسطة ${CURRENT_ACTOR}`,
-              "system"
-            );
+            recordNoteLocalAndCloud(prev, `تم تحديث موعد المتابعة القادمة إلى ${formatDateArabic(payload.nextFollowUp)} بواسطة ${currentActorName()}`, "system");
           }
 
-          if (isCloudMode && supabaseClient) {
-            await cloudUpdateLead(id, {
-              name: updated.name,
-              phone: updated.phone,
-              area: updated.area,
-              budget: updated.budget,
-              stage: updated.stage,
-              rep_id: updated.repId || null,
-              priority: updated.priority,
-              source: updated.source,
-              next_follow_up: updated.nextFollowUp || null,
-            });
-          }
+          Object.assign(prev, payload);
           showToast("تم تحديث بيانات العميل بنجاح.");
-        }
-      } else {
-        const initialNote = document.getElementById("leadInitialNote").value.trim();
-        const newLead = {
-          id: generateId("ld"),
-          ...payload,
-          createdAt: getTodayISO(),
-          notes: [],
-        };
-
-        if (isCloudMode && supabaseClient) {
+        } else {
+          const initialNote = document.getElementById("leadInitialNote").value.trim();
           const { data, error } = await supabaseClient
             .from("leads")
             .insert({
-              name: newLead.name,
-              phone: newLead.phone,
-              area: newLead.area,
-              budget: newLead.budget,
-              stage: newLead.stage,
-              rep_id: newLead.repId || null,
-              priority: newLead.priority,
-              source: newLead.source,
-              next_follow_up: newLead.nextFollowUp || null,
+              name: payload.name,
+              phone: payload.phone,
+              area: payload.area,
+              budget: payload.budget,
+              stage: payload.stage,
+              rep_id: payload.repId || null,
+              priority: payload.priority,
+              source: payload.source,
+              next_follow_up: payload.nextFollowUp || null,
             })
             .select()
             .single();
           if (error) throw error;
-          newLead.id = data.id;
+
+          await cloudInsertNote(data.id, `تم إضافة العميل وإسناده إلى «${getRepName(payload.repId)}» بواسطة ${currentActorName()}`, "system");
+          if (initialNote) await cloudInsertNote(data.id, initialNote, "manual");
+          await loadAllDataFromSupabase(true);
+          showToast("تم إضافة العميل الجديد بنجاح.");
         }
 
-        recordNote(newLead, `تم إضافة العميل وإسناده إلى «${getRepName(newLead.repId)}» بواسطة ${CURRENT_ACTOR}`, "system");
-        if (initialNote) recordNote(newLead, initialNote, "manual");
-        state.leads.unshift(newLead);
-        showToast("تم إضافة العميل الجديد بنجاح.");
+        closeModal("leadModal");
+        renderAll();
+      } catch (err) {
+        showToast(`فشل الحفظ: ${err.message}`, "error");
       }
-
-      saveLocalState();
-      closeModal("leadModal");
-      renderAll();
     });
   }
 
   async function handleDeleteLead(leadId) {
+    if (!isAdmin()) {
+      showToast("صلاحية الحذف متاحة لمدير الفريق فقط.", "error");
+      return;
+    }
     const lead = state.leads.find((l) => l.id === leadId);
-    if (!lead) return;
-    if (!confirm(`هل أنت متأكد من حذف العميل «${lead.name}»؟`)) return;
+    if (!lead || !confirm(`هل أنت متأكد من حذف العميل «${lead.name}»؟`)) return;
     try {
-      if (isCloudMode && supabaseClient) {
-        const { error } = await supabaseClient.from("leads").delete().eq("id", leadId);
-        if (error) throw error;
-      }
+      const { error } = await supabaseClient.from("leads").delete().eq("id", leadId);
+      if (error) throw error;
       state.leads = state.leads.filter((l) => l.id !== leadId);
-      saveLocalState();
       renderAll();
       showToast("تم حذف العميل.", "info");
     } catch (err) {
@@ -1817,17 +1777,14 @@
     const newLabel = getStageMeta(newStage).label;
     lead.stage = newStage;
 
-    recordNote(lead, `تم تغيير الحالة من «${oldLabel}» إلى «${newLabel}» بواسطة ${CURRENT_ACTOR}`, "system");
-
     try {
-      if (isCloudMode && supabaseClient) {
-        await cloudUpdateLead(lead.id, { stage: newStage });
-      }
-      saveLocalState();
+      await cloudUpdateLead(lead.id, { stage: newStage });
+      recordNoteLocalAndCloud(lead, `تم تغيير الحالة من «${oldLabel}» إلى «${newLabel}» بواسطة ${currentActorName()}`, "system");
       renderAll();
       showToast(`تم نقل «${lead.name}» إلى مرحلة «${newLabel}».`);
     } catch (err) {
       showToast(`تعذّر تحديث المرحلة: ${err.message}`, "error");
+      loadAllDataFromSupabase(true);
     }
   }
 
@@ -1835,16 +1792,12 @@
     const lead = state.leads.find((l) => l.id === leadId);
     if (!lead) return;
     const newDate = addDaysISO(Number(addDays));
-    lead.nextFollowUp = newDate;
     const label = addDays === 1 ? "بكرة" : addDays === 3 ? "بعد 3 أيام" : "الأسبوع الجاي";
 
-    recordNote(lead, `تم تأجيل موعد المتابعة إلى ${formatDateArabic(newDate)} (${label}) بواسطة ${CURRENT_ACTOR}`, "system");
-
     try {
-      if (isCloudMode && supabaseClient) {
-        await cloudUpdateLead(lead.id, { next_follow_up: newDate });
-      }
-      saveLocalState();
+      await cloudUpdateLead(lead.id, { next_follow_up: newDate });
+      lead.nextFollowUp = newDate;
+      recordNoteLocalAndCloud(lead, `تم تأجيل موعد المتابعة إلى ${formatDateArabic(newDate)} (${label}) بواسطة ${currentActorName()}`, "system");
       renderAll();
       showToast(`تمت جدولة متابعة «${lead.name}» لـ ${label}.`);
     } catch (err) {
@@ -1852,7 +1805,7 @@
     }
   }
 
-  // ==================== NOTES & ACTIVITY AUDIT LOG MODAL ====================
+  // ==================== NOTES TIMELINE MODAL ====================
   function openNotesModal(leadId) {
     const lead = state.leads.find((l) => l.id === leadId);
     if (!lead) return;
@@ -1881,12 +1834,10 @@
     if (activeNoteFilter !== "all") {
       notes = notes.filter((n) => (n.noteType || "manual") === activeNoteFilter);
     }
-
     if (notes.length === 0) {
       container.innerHTML = `<div class="text-xs text-muted text-center py-6 surface-subtle rounded-xl">لا توجد سجلات مطابقة لهذا التصنيف بعد.</div>`;
       return;
     }
-
     container.innerHTML = notes
       .map((n) => {
         const isSys = n.noteType === "system";
@@ -1898,10 +1849,7 @@
             </div>
             <div class="flex items-center justify-between text-[10px] text-muted">
               <span class="px-1.5 py-0.5 rounded surface-subtle font-bold">${isSys ? "سجل نظام" : "ملاحظة يدوية"}</span>
-              <span class="tabular-nums flex items-center gap-1">
-                <i data-lucide="clock" class="w-3 h-3"></i>
-                ${escapeHtml(n.timestamp || "")}
-              </span>
+              <span class="tabular-nums flex items-center gap-1"><i data-lucide="clock" class="w-3 h-3"></i>${escapeHtml(n.timestamp || "")}</span>
             </div>
           </div>
         `;
@@ -1920,15 +1868,12 @@
     if (!lead || !text) return;
 
     await withButtonLoading(btn, async () => {
-      recordNote(lead, text, "manual");
+      recordNoteLocalAndCloud(lead, text, "manual");
       if (nextDate && nextDate !== lead.nextFollowUp) {
+        await cloudUpdateLead(lead.id, { next_follow_up: nextDate });
         lead.nextFollowUp = nextDate;
-        recordNote(lead, `تم تحديث موعد المتابعة القادمة إلى ${formatDateArabic(nextDate)} بواسطة ${CURRENT_ACTOR}`, "system");
-        if (isCloudMode && supabaseClient) {
-          await cloudUpdateLead(lead.id, { next_follow_up: nextDate });
-        }
+        recordNoteLocalAndCloud(lead, `تم تحديث موعد المتابعة القادمة إلى ${formatDateArabic(nextDate)} بواسطة ${currentActorName()}`, "system");
       }
-      saveLocalState();
       document.getElementById("newNoteText").value = "";
       renderNotesTimeline(lead);
       renderAll();
@@ -1936,7 +1881,7 @@
     });
   }
 
-  // ==================== EXPORT / IMPORT / RESET ====================
+  // ==================== EXPORT / IMPORT / BULK PASTE ====================
   function triggerDownload(content, filename, mimeType) {
     const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
@@ -1950,68 +1895,25 @@
   }
 
   function exportCSV() {
-    const headers = [
-      "الاسم", "الهاتف", "المنطقة", "الميزانية (ج.م)", "المرحلة",
-      "مندوب المبيعات", "الأولوية", "مصدر العميل", "تاريخ المتابعة القادمة", "عدد السجلات", "آخر تحديث",
-    ];
-    const esc = (val) => `"${String(val ?? "").replace(/"/g, '""')}"`;
-    const rows = state.leads.map((l) => {
-      const last = l.notes && l.notes.length ? l.notes[l.notes.length - 1].text : "";
-      return [
-        l.name, normalizeEgyptianPhone(l.phone), l.area, l.budget || 0,
-        getStageMeta(l.stage).label, getRepName(l.repId), PRIORITY_META[l.priority]?.label || "متوسطة",
-        l.source || "", l.nextFollowUp || "", (l.notes || []).length, last,
-      ].map(esc).join(",");
-    });
+    const headers = ["الاسم", "الهاتف", "المنطقة", "الميزانية (ج.م)", "المرحلة", "مندوب المبيعات", "الأولوية", "المصدر", "المتابعة القادمة"];
+    const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = state.leads.map((l) =>
+      [l.name, normalizeEgyptianPhone(l.phone), l.area, l.budget || 0, getStageMeta(l.stage).label, getRepName(l.repId), PRIORITY_META[l.priority]?.label || "متوسطة", l.source || "", l.nextFollowUp || ""].map(esc).join(",")
+    );
     triggerDownload("\uFEFF" + [headers.map(esc).join(","), ...rows].join("\r\n"), `realestate-leads-${getTodayISO()}.csv`, "text/csv;charset=utf-8;");
     showToast("تم تصدير ملف CSV متوافق مع Excel.");
   }
 
   function exportJSON() {
-    triggerDownload(JSON.stringify({ exportedAt: new Date().toISOString(), version: 2, data: state }, null, 2), `realestate-backup-${getTodayISO()}.json`, "application/json");
+    if (!isAdmin()) return;
+    triggerDownload(JSON.stringify({ exportedAt: new Date().toISOString(), version: 3, data: state }, null, 2), `realestate-backup-${getTodayISO()}.json`, "application/json");
     showToast("تم تصدير النسخة الاحتياطية JSON.");
   }
 
-  function importJSONFile(file) {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(String(reader.result));
-        const candidate = parsed.data && parsed.data.leads ? parsed.data : parsed;
-        if (!candidate || !Array.isArray(candidate.leads) || !Array.isArray(candidate.reps)) {
-          throw new Error("Invalid backup structure");
-        }
-        state = {
-          reps: candidate.reps.map((r) => ({ ...r, is_active: r.is_active !== false })),
-          leads: candidate.leads.map((l) => ({ ...l, phone: normalizeEgyptianPhone(l.phone) || l.phone })),
-          target: candidate.target || { amount: 25000000, deals: 8 },
-        };
-        saveLocalState();
-        renderAll();
-        showToast(`تم استيراد ${state.leads.length} عميل بنجاح.`);
-      } catch (err) {
-        console.error(err);
-        showToast("ملف JSON غير صالح أو تالف.", "error");
-      }
-    };
-    reader.readAsText(file, "UTF-8");
-  }
-
-  function resetSampleData() {
-    if (!confirm("هل تريد إعادة تعيين جميع البيانات إلى البيانات التجريبية؟")) return;
-    state = buildSampleData();
-    saveLocalState();
-    renderAll();
-    showToast("تمت إعادة تعيين البيانات التجريبية.", "info");
-  }
-
-  // ==================== QUICK PASTE WITH NORMALIZATION & DEDUP ====================
   function parsePasteText(raw) {
     const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const seenInBatch = new Set();
+    const seen = new Set();
     const results = [];
-
     for (const line of lines) {
       const delimiter = line.includes("\t") ? "\t" : line.includes(";") ? ";" : ",";
       const cols = line.split(delimiter).map((c) => c.trim().replace(/^"|"$/g, ""));
@@ -2021,15 +1923,12 @@
 
       const phone = normalizeEgyptianPhone(phoneRaw);
       const existingDup = findDuplicateLeadByPhone(phone);
-      const batchDup = phone && seenInBatch.has(phone);
-      if (phone) seenInBatch.add(phone);
-
-      const budget = Number(String(budgetRaw || "").replace(/[^\d.]/g, "")) || 0;
-      const stage = mapStatusInputToStageId(statusRaw);
+      const batchDup = phone && seen.has(phone);
+      if (phone) seen.add(phone);
 
       let repId = "";
       if (repRaw) {
-        const match = state.reps.find((r) => r.name.trim() === repRaw.trim());
+        const match = state.profiles.find((p) => p.full_name.trim() === repRaw.trim());
         if (match) repId = match.id;
       }
 
@@ -2037,17 +1936,12 @@
         name: name || "عميل بدون اسم",
         phone,
         area: area || "الكوامل",
-        budget,
-        stage,
+        budget: Number(String(budgetRaw || "").replace(/[^\d.]/g, "")) || 0,
+        stage: mapStatusInputToStageId(statusRaw),
         repNameRaw: repRaw ? repRaw.trim() : "",
         repId,
         nextFollowUp: parseISODate(followUpRaw) ? followUpRaw.trim() : addDaysISO(1),
         isDuplicate: Boolean(existingDup || batchDup),
-        dupReason: existingDup
-          ? `مسجل لـ ${existingDup.name} (${getRepName(existingDup.repId)})`
-          : batchDup
-          ? "مكرر داخل النص الملصق"
-          : "",
       });
     }
     return results;
@@ -2057,36 +1951,25 @@
     parsedPasteLeads = parsePasteText(document.getElementById("pasteTextarea").value);
     const valid = parsedPasteLeads.filter((r) => !r.isDuplicate);
     const dups = parsedPasteLeads.filter((r) => r.isDuplicate);
-
     document.getElementById("pastePreviewCount").textContent = `${valid.length} جديد جاهز`;
     const dupEl = document.getElementById("pasteDuplicateCount");
     dupEl.textContent = `${dups.length} مكرر (سيتم تجاهله)`;
     dupEl.classList.toggle("hidden", dups.length === 0);
-
-    const confirmBtn = document.getElementById("confirmPasteImportBtn");
-    confirmBtn.disabled = valid.length === 0;
+    document.getElementById("confirmPasteImportBtn").disabled = valid.length === 0;
 
     const box = document.getElementById("pastePreviewBox");
     const tbody = document.getElementById("pastePreviewBody");
     if (parsedPasteLeads.length === 0) {
       box.classList.add("hidden");
-      tbody.innerHTML = "";
       return;
     }
-
     box.classList.remove("hidden");
     tbody.innerHTML = parsedPasteLeads
       .slice(0, 60)
       .map(
         (r) => `
           <tr class="${r.isDuplicate ? "row-overdue opacity-75" : ""}">
-            <td class="px-3 py-2 whitespace-nowrap">
-              ${
-                r.isDuplicate
-                  ? `<span class="px-1.5 py-0.5 rounded bg-red-600/15 text-red-700 dark:text-red-300 font-bold text-[10px]" title="${escapeHtml(r.dupReason)}">مكرر</span>`
-                  : `<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold text-[10px]">جديد</span>`
-              }
-            </td>
+            <td class="px-3 py-2">${r.isDuplicate ? '<span class="px-1.5 py-0.5 rounded bg-red-600/15 text-red-700 dark:text-red-300 font-bold text-[10px]">مكرر</span>' : '<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold text-[10px]">جديد</span>'}</td>
             <td class="px-3 py-2 font-bold">${escapeHtml(r.name)}</td>
             <td class="px-3 py-2 tabular-nums" dir="ltr">${escapeHtml(r.phone)}</td>
             <td class="px-3 py-2">${escapeHtml(r.area)}</td>
@@ -2101,52 +1984,40 @@
   }
 
   async function confirmPasteImport() {
+    if (!isAdmin()) return;
     const valid = parsedPasteLeads.filter((r) => !r.isDuplicate);
     if (valid.length === 0) return;
 
     const btn = document.getElementById("confirmPasteImportBtn");
     await withButtonLoading(btn, async () => {
-      for (const item of valid) {
-        let finalRepId = item.repId;
-        if (item.repNameRaw && !finalRepId) {
-          const newRep = { id: generateId("rep"), name: item.repNameRaw, is_active: true, lastAssignedAt: 0 };
-          state.reps.push(newRep);
-          finalRepId = newRep.id;
-        } else if (!finalRepId) {
-          finalRepId = getNextRoundRobinRepId();
-        }
-
-        const newLead = {
-          id: generateId("ld"),
-          name: item.name,
-          phone: item.phone,
-          area: item.area,
-          budget: item.budget,
-          stage: item.stage,
-          repId: finalRepId,
-          priority: item.budget >= 3500000 ? "high" : "medium",
-          source: "استيراد Excel",
-          nextFollowUp: item.nextFollowUp,
-          createdAt: getTodayISO(),
-          notes: [],
-        };
-        recordNote(newLead, `تم الاستيراد من Excel وإسناده إلى «${getRepName(finalRepId)}»`, "system");
-        state.leads.unshift(newLead);
+      const inserts = valid.map((item) => ({
+        name: item.name,
+        phone: item.phone,
+        area: item.area,
+        budget: item.budget,
+        stage: item.stage,
+        rep_id: item.repId || getNextRoundRobinRepId() || null,
+        priority: item.budget >= 3500000 ? "high" : "medium",
+        source: "استيراد Excel",
+        next_follow_up: item.nextFollowUp || null,
+      }));
+      const { error } = await supabaseClient.from("leads").insert(inserts);
+      if (error) {
+        showToast(`فشل الاستيراد: ${error.message}`, "error");
+        return;
       }
-
-      const skipped = parsedPasteLeads.length - valid.length;
-      saveLocalState();
       document.getElementById("pasteTextarea").value = "";
       parsedPasteLeads = [];
       updatePastePreview();
       closeModal("pasteModal");
-      renderAll();
-      showToast(`تم استيراد ${valid.length} عميل${skipped > 0 ? ` وتجاهل ${skipped} مكرر` : ""}.`);
+      await loadAllDataFromSupabase(true);
+      showToast(`تم استيراد ${valid.length} عميل بنجاح إلى Supabase!`);
     }, "جاري الاستيراد...");
   }
 
-  // ==================== TARGET & TEAM MANAGEMENT ====================
+  // ==================== TARGET MODAL ====================
   function openTargetModal() {
+    if (!isAdmin()) return;
     document.getElementById("targetAmountInput").value = state.target.amount || 0;
     document.getElementById("targetDealsInput").value = state.target.deals || 1;
     openModal("targetModal");
@@ -2154,153 +2025,26 @@
 
   async function handleSaveTarget(e) {
     e.preventDefault();
+    if (!isAdmin()) return;
     const btn = document.getElementById("saveTargetSubmitBtn");
     await withButtonLoading(btn, async () => {
-      state.target = {
-        amount: Math.max(0, Number(document.getElementById("targetAmountInput").value) || 0),
-        deals: Math.max(1, Number(document.getElementById("targetDealsInput").value) || 1),
-      };
-      if (isCloudMode && supabaseClient) {
-        await supabaseClient.from("app_settings").upsert({
-          id: 1,
-          target_amount: state.target.amount,
-          target_deals: state.target.deals,
-        });
+      const amount = Math.max(0, Number(document.getElementById("targetAmountInput").value) || 0);
+      const deals = Math.max(1, Number(document.getElementById("targetDealsInput").value) || 1);
+      const { error } = await supabaseClient.from("app_settings").upsert({ id: 1, target_amount: amount, target_deals: deals });
+      if (error) {
+        showToast(`تعذّر حفظ الهدف: ${error.message}`, "error");
+        return;
       }
-      saveLocalState();
+      state.target = { amount, deals };
       closeModal("targetModal");
       renderKPIs();
       showToast("تم تحديث الهدف الشهري بنجاح.");
     });
   }
 
-  async function toggleRepActive(repId) {
-    const rep = state.reps.find((r) => r.id === repId);
-    if (!rep) return;
-    const nextVal = rep.is_active === false;
-    rep.is_active = nextVal;
-
-    try {
-      if (isCloudMode && supabaseClient) {
-        await supabaseClient.from("profiles").update({ is_active: nextVal }).eq("id", repId);
-      }
-      saveLocalState();
-      renderRepsModalList();
-      renderAll();
-      showToast(nextVal ? `تم تفعيل المندوب «${rep.name}» في Round-Robin.` : `تم إيقاف «${rep.name}» مؤقتاً عن التوزيع التلقائي.`, "info");
-    } catch (err) {
-      showToast(`تعذّر التحديث: ${err.message}`, "error");
-    }
-  }
-
-  function renderRepsModalList() {
-    const list = document.getElementById("repsList");
-    list.innerHTML = state.reps
-      .map((rep) => {
-        const isActive = rep.is_active !== false;
-        const count = state.leads.filter((l) => l.repId === rep.id).length;
-        return `
-          <div class="flex items-center justify-between p-3 rounded-xl border border-theme gap-2">
-            <div class="min-w-0">
-              <div class="font-bold text-sm truncate">${escapeHtml(rep.name)}</div>
-              <div class="text-[11px] text-muted tabular-nums">${count} عميل • ${isActive ? "نشط في Round-Robin" : "موقوف"}</div>
-            </div>
-            <div class="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                class="switch-track ${isActive ? "active" : ""}"
-                data-toggle-rep-active="${rep.id}"
-                title="تفعيل / إيقاف"
-              >
-                <span class="switch-thumb"></span>
-              </button>
-              <button
-                type="button"
-                data-remove-rep="${rep.id}"
-                class="btn-ghost w-8 h-8 rounded-lg flex items-center justify-center hover:text-red-600 hover:border-red-500/40"
-                title="حذف المندوب"
-              >
-                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-              </button>
-            </div>
-          </div>
-        `;
-      })
-      .join("");
-    refreshIcons();
-  }
-
-  async function handleAddRep(e) {
-    e.preventDefault();
-    const btn = document.getElementById("addRepSubmitBtn");
-    const input = document.getElementById("newRepName");
-    const name = input.value.trim();
-    if (!name) return;
-    if (state.reps.some((r) => r.name.trim() === name)) {
-      showToast("هذا المندوب مضاف بالفعل.", "error");
-      return;
-    }
-
-    await withButtonLoading(btn, async () => {
-      const newRep = { id: generateId("rep"), name, is_active: true, lastAssignedAt: 0 };
-      if (isCloudMode && supabaseClient) {
-        const { data, error } = await supabaseClient
-          .from("profiles")
-          .insert({ full_name: name, role: "sales", is_active: true })
-          .select()
-          .single();
-        if (error) throw error;
-        newRep.id = data.id;
-      }
-      state.reps.push(newRep);
-      input.value = "";
-      saveLocalState();
-      renderRepsModalList();
-      renderAll();
-      showToast(`تمت إضافة المندوب «${name}».`);
-    });
-  }
-
-  async function handleRemoveRep(repId) {
-    if (state.reps.length <= 1) {
-      showToast("يجب بقاء مندوب واحد على الأقل.", "error");
-      return;
-    }
-    const rep = state.reps.find((r) => r.id === repId);
-    if (!rep) return;
-    const assignedCount = state.leads.filter((l) => l.repId === repId).length;
-    if (assignedCount > 0 && !confirm(`لدى «${rep.name}» عدد ${assignedCount} عميل. سيتم نقلهم إلى أول مندوب متاح. متابعة؟`)) {
-      return;
-    }
-    state.reps = state.reps.filter((r) => r.id !== repId);
-    const fallbackRepId = state.reps[0].id;
-    state.leads.forEach((l) => {
-      if (l.repId === repId) {
-        l.repId = fallbackRepId;
-        recordNote(l, `تم إعادة إسناد العميل تلقائياً إلى «${getRepName(fallbackRepId)}»`, "system");
-      }
-    });
-    if (isCloudMode && supabaseClient) {
-      await supabaseClient.from("profiles").delete().eq("id", repId);
-    }
-    saveLocalState();
-    renderRepsModalList();
-    renderAll();
-    showToast("تم حذف المندوب وإعادة إسناد العملاء.");
-  }
-
-  // ==================== CLEAR FILTERS ====================
   function clearAllFilters() {
-    filters.search = "";
-    filters.repId = "all";
-    filters.stage = "all";
-    filters.area = "all";
-    filters.source = "all";
-    filters.priority = "all";
-    filters.overdueOnly = false;
-    filters.todayOnly = false;
+    Object.assign(filters, { search: "", repId: "all", stage: "all", area: "all", source: "all", priority: "all", overdueOnly: false, todayOnly: false });
     visibleRowsLimit = PAGE_SIZE;
-
     document.getElementById("searchInput").value = "";
     document.getElementById("filterRep").value = "all";
     document.getElementById("filterStage").value = "all";
@@ -2312,9 +2056,41 @@
 
   // ==================== EVENT LISTENERS ====================
   function bindEvents() {
+    // Theme toggles (login screen + header)
     document.getElementById("themeToggleBtn").addEventListener("click", toggleTheme);
+    document.getElementById("authThemeToggleBtn").addEventListener("click", toggleTheme);
 
-    // Data dropdown menu
+    // Login screen events
+    document.getElementById("loginForm").addEventListener("submit", handleLoginSubmit);
+    document.getElementById("togglePasswordBtn").addEventListener("click", () => {
+      const inp = document.getElementById("loginPassword");
+      const icon = document.getElementById("togglePasswordIcon");
+      const isPass = inp.type === "password";
+      inp.type = isPass ? "text" : "password";
+      icon.setAttribute("data-lucide", isPass ? "eye-off" : "eye");
+      refreshIcons();
+    });
+    document.getElementById("toggleLoginSbConfigBtn").addEventListener("click", () => {
+      const panel = document.getElementById("loginSbConfigPanel");
+      panel.classList.toggle("hidden");
+    });
+    document.getElementById("saveLoginSbConfigBtn").addEventListener("click", () => {
+      const url = document.getElementById("loginSbUrlInput").value.trim();
+      const key = document.getElementById("loginSbKeyInput").value.trim();
+      if (!url || !key) {
+        showLoginError("يرجى إدخال كل من Project URL و Anon Public Key.");
+        return;
+      }
+      saveSupabaseConfig(url, key);
+      supabaseClient = null;
+      hideLoginError();
+      showToast("تم حفظ إعدادات الاتصال، يمكنك الآن تسجيل الدخول.");
+    });
+
+    // Logout button
+    document.getElementById("logoutBtn").addEventListener("click", handleLogout);
+
+    // Dropdown menu
     const dataMenuBtn = document.getElementById("dataMenuBtn");
     const dataMenuDropdown = document.getElementById("dataMenuDropdown");
     dataMenuBtn.addEventListener("click", (e) => {
@@ -2323,14 +2099,11 @@
     });
     document.addEventListener("click", (e) => {
       dataMenuDropdown.classList.add("hidden");
-      if (!e.target.closest("#waTemplatePopover") && !e.target.closest("[data-wa-picker]")) {
-        closeWaPopover();
-      }
+      if (!e.target.closest("#waTemplatePopover") && !e.target.closest("[data-wa-picker]")) closeWaPopover();
     });
-
     document.getElementById("closeWaPopoverBtn").addEventListener("click", closeWaPopover);
 
-    // Global delegated clicks
+    // Delegated clicks
     document.addEventListener("click", (e) => {
       const waTrigger = e.target.closest("[data-wa-picker]");
       if (waTrigger) {
@@ -2338,24 +2111,25 @@
         openWaPopover(waTrigger.dataset.waPicker, waTrigger);
         return;
       }
-
       if (e.target.closest("[data-wa-template-link]")) {
         closeWaPopover();
         return;
       }
-
-      const rescheduleBtn = e.target.closest("[data-reschedule-id]");
-      if (rescheduleBtn) {
-        handleQuickReschedule(rescheduleBtn.dataset.rescheduleId, Number(rescheduleBtn.dataset.rescheduleDays));
+      const resched = e.target.closest("[data-reschedule-id]");
+      if (resched) {
+        handleQuickReschedule(resched.dataset.rescheduleId, Number(resched.dataset.rescheduleDays));
         return;
       }
-
-      const toggleRepBtn = e.target.closest("[data-toggle-rep-active]");
-      if (toggleRepBtn) {
-        toggleRepActive(toggleRepBtn.dataset.toggleRepActive);
+      const toggleRep = e.target.closest("[data-toggle-rep-active]");
+      if (toggleRep && !toggleRep.disabled) {
+        toggleRepActive(toggleRep.dataset.toggleRepActive);
         return;
       }
-
+      const saveTargetBtn = e.target.closest("[data-save-user-target]");
+      if (saveTargetBtn) {
+        handleUpdateUserTarget(saveTargetBtn.dataset.saveUserTarget, saveTargetBtn);
+        return;
+      }
       const noteFilterBtn = e.target.closest(".note-filter-btn");
       if (noteFilterBtn) {
         activeNoteFilter = noteFilterBtn.dataset.noteFilter;
@@ -2364,29 +2138,24 @@
         if (lead) renderNotesTimeline(lead);
         return;
       }
-
       const actionEl = e.target.closest("[data-action]");
       if (actionEl) {
         const act = actionEl.dataset.action;
         dataMenuDropdown.classList.add("hidden");
-        if (act === "open-paste") openModal("pasteModal");
-        else if (act === "open-team") {
-          renderRepsModalList();
-          openModal("teamModal");
-        } else if (act === "open-target") openTargetModal();
-        else if (act === "open-supabase") {
+        if (act === "open-paste" && isAdmin()) openModal("pasteModal");
+        else if (act === "open-users-tab" && isAdmin()) switchTab("users");
+        else if (act === "open-target" && isAdmin()) openTargetModal();
+        else if (act === "open-supabase" && isAdmin()) {
           const cfg = getSupabaseConfig();
           document.getElementById("sbUrlInput").value = cfg?.url || "";
           document.getElementById("sbKeyInput").value = cfg?.key || "";
-          document.getElementById("sbDisconnectBtn").classList.toggle("hidden", !isCloudMode);
           openModal("supabaseModal");
         } else if (act === "export-csv") exportCSV();
-        else if (act === "export-json") exportJSON();
-        else if (act === "import-json") document.getElementById("jsonFileInput").click();
-        else if (act === "reset-data") resetSampleData();
+        else if (act === "export-json" && isAdmin()) exportJSON();
+        else if (act === "import-json" && isAdmin()) document.getElementById("jsonFileInput").click();
+        else if (act === "logout") handleLogout();
         return;
       }
-
       const closeBtn = e.target.closest("[data-close]");
       if (closeBtn) {
         closeModal(closeBtn.dataset.close);
@@ -2396,139 +2165,66 @@
         closeModal(e.target.id);
         return;
       }
-
       const editBtn = e.target.closest("[data-action-edit]");
-      if (editBtn) {
-        openEditLeadModal(editBtn.dataset.actionEdit);
-        return;
-      }
+      if (editBtn) openEditLeadModal(editBtn.dataset.actionEdit);
       const noteBtn = e.target.closest("[data-action-note]");
-      if (noteBtn) {
-        openNotesModal(noteBtn.dataset.actionNote);
-        return;
-      }
+      if (noteBtn) openNotesModal(noteBtn.dataset.actionNote);
       const delBtn = e.target.closest("[data-action-delete]");
-      if (delBtn) {
-        handleDeleteLead(delBtn.dataset.actionDelete);
-        return;
-      }
+      if (delBtn) handleDeleteLead(delBtn.dataset.actionDelete);
       const removeRepBtn = e.target.closest("[data-remove-rep]");
-      if (removeRepBtn) {
-        handleRemoveRep(removeRepBtn.dataset.removeRep);
-      }
+      if (removeRepBtn && !removeRepBtn.disabled) handleRemoveProfile(removeRepBtn.dataset.removeRep);
     });
 
-    // Inline stage change
+    // Inline selects
     document.addEventListener("change", (e) => {
       const stageSel = e.target.closest("[data-inline-stage]");
       if (stageSel) handleStageChange(stageSel.dataset.inlineStage, stageSel.value);
-    });
-
-    // JSON file import
-    document.getElementById("jsonFileInput").addEventListener("change", (e) => {
-      const file = e.target.files?.[0];
-      if (file) importJSONFile(file);
-      e.target.value = "";
+      const roleSel = e.target.closest("[data-user-role-select]");
+      if (roleSel) handleUpdateUserRole(roleSel.dataset.userRoleSelect, roleSel.value);
     });
 
     // Tabs
     document.querySelectorAll(".tab-btn").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
 
-    // View Toggle (Table vs Kanban)
-    document.getElementById("viewTableBtn").addEventListener("click", () => {
-      currentView = "table";
-      renderLeadsSection();
-    });
-    document.getElementById("viewKanbanBtn").addEventListener("click", () => {
-      currentView = "kanban";
-      renderLeadsSection();
-    });
+    // View toggles
+    document.getElementById("viewTableBtn").addEventListener("click", () => { currentView = "table"; renderLeadsSection(); });
+    document.getElementById("viewKanbanBtn").addEventListener("click", () => { currentView = "kanban"; renderLeadsSection(); });
 
-    // Pagination buttons
-    document.getElementById("showMoreLeadsBtn").addEventListener("click", () => {
-      visibleRowsLimit += PAGE_SIZE;
-      renderLeadsSection();
-    });
-    document.getElementById("showAllLeadsBtn").addEventListener("click", () => {
-      visibleRowsLimit = Number.MAX_SAFE_INTEGER;
-      renderLeadsSection();
-    });
+    // Pagination
+    document.getElementById("showMoreLeadsBtn").addEventListener("click", () => { visibleRowsLimit += PAGE_SIZE; renderLeadsSection(); });
+    document.getElementById("showAllLeadsBtn").addEventListener("click", () => { visibleRowsLimit = Number.MAX_SAFE_INTEGER; renderLeadsSection(); });
 
     // Primary buttons
     document.getElementById("addLeadBtn").addEventListener("click", openAddLeadModal);
     document.getElementById("editTargetBtn").addEventListener("click", openTargetModal);
-
-    // KPI Quick Filters
-    document.getElementById("quickFilterOverdueBtn").addEventListener("click", () => {
-      filters.overdueOnly = true;
-      filters.todayOnly = false;
-      visibleRowsLimit = PAGE_SIZE;
-      switchTab("overview");
+    document.getElementById("openAddUserModalBtn").addEventListener("click", () => {
+      document.getElementById("addUserErrorBox").classList.add("hidden");
+      openModal("addUserModal");
     });
-    const toggleTodayFilter = () => {
-      filters.todayOnly = !filters.todayOnly;
-      if (filters.todayOnly) filters.overdueOnly = false;
-      visibleRowsLimit = PAGE_SIZE;
-      switchTab("overview");
+
+    // Filters
+    document.getElementById("quickFilterOverdueBtn").addEventListener("click", () => {
+      filters.overdueOnly = true; filters.todayOnly = false; visibleRowsLimit = PAGE_SIZE; switchTab("overview");
+    });
+    const toggleToday = () => {
+      filters.todayOnly = !filters.todayOnly; if (filters.todayOnly) filters.overdueOnly = false; visibleRowsLimit = PAGE_SIZE; switchTab("overview");
     };
-    document.getElementById("kpiTodayCard").addEventListener("click", toggleTodayFilter);
-    document.getElementById("todayQuickBtn").addEventListener("click", toggleTodayFilter);
+    document.getElementById("kpiTodayCard").addEventListener("click", toggleToday);
+    document.getElementById("todayQuickBtn").addEventListener("click", toggleToday);
     document.getElementById("goToOverdueTabBtn").addEventListener("click", () => switchTab("overdue"));
 
-    // Search & Filters
-    document.getElementById("searchInput").addEventListener("input", (e) => {
-      filters.search = e.target.value;
-      visibleRowsLimit = PAGE_SIZE;
-      renderLeadsSection();
-    });
-    document.getElementById("filterRep").addEventListener("change", (e) => {
-      filters.repId = e.target.value;
-      visibleRowsLimit = PAGE_SIZE;
-      renderLeadsSection();
-    });
-    document.getElementById("filterStage").addEventListener("change", (e) => {
-      filters.stage = e.target.value;
-      visibleRowsLimit = PAGE_SIZE;
-      renderLeadsSection();
-    });
-    document.getElementById("filterArea").addEventListener("change", (e) => {
-      filters.area = e.target.value;
-      visibleRowsLimit = PAGE_SIZE;
-      renderLeadsSection();
-    });
-    document.getElementById("filterSource").addEventListener("change", (e) => {
-      filters.source = e.target.value;
-      visibleRowsLimit = PAGE_SIZE;
-      renderLeadsSection();
-    });
-    document.getElementById("filterPriority").addEventListener("change", (e) => {
-      filters.priority = e.target.value;
-      visibleRowsLimit = PAGE_SIZE;
-      renderLeadsSection();
-    });
-    document.getElementById("sortSelect").addEventListener("change", (e) => {
-      filters.sort = e.target.value;
-      renderLeadsSection();
-    });
-
-    document.getElementById("chipOverdueOnly").addEventListener("click", () => {
-      filters.overdueOnly = !filters.overdueOnly;
-      if (filters.overdueOnly) filters.todayOnly = false;
-      visibleRowsLimit = PAGE_SIZE;
-      renderLeadsSection();
-    });
-    document.getElementById("chipTodayOnly").addEventListener("click", () => {
-      filters.todayOnly = !filters.todayOnly;
-      if (filters.todayOnly) filters.overdueOnly = false;
-      visibleRowsLimit = PAGE_SIZE;
-      renderLeadsSection();
-    });
+    document.getElementById("searchInput").addEventListener("input", (e) => { filters.search = e.target.value; visibleRowsLimit = PAGE_SIZE; renderLeadsSection(); });
+    document.getElementById("filterRep").addEventListener("change", (e) => { filters.repId = e.target.value; visibleRowsLimit = PAGE_SIZE; renderLeadsSection(); });
+    document.getElementById("filterStage").addEventListener("change", (e) => { filters.stage = e.target.value; visibleRowsLimit = PAGE_SIZE; renderLeadsSection(); });
+    document.getElementById("filterArea").addEventListener("change", (e) => { filters.area = e.target.value; visibleRowsLimit = PAGE_SIZE; renderLeadsSection(); });
+    document.getElementById("filterSource").addEventListener("change", (e) => { filters.source = e.target.value; visibleRowsLimit = PAGE_SIZE; renderLeadsSection(); });
+    document.getElementById("filterPriority").addEventListener("change", (e) => { filters.priority = e.target.value; visibleRowsLimit = PAGE_SIZE; renderLeadsSection(); });
+    document.getElementById("sortSelect").addEventListener("change", (e) => { filters.sort = e.target.value; renderLeadsSection(); });
+    document.getElementById("chipOverdueOnly").addEventListener("click", () => { filters.overdueOnly = !filters.overdueOnly; if (filters.overdueOnly) filters.todayOnly = false; renderLeadsSection(); });
+    document.getElementById("chipTodayOnly").addEventListener("click", () => { filters.todayOnly = !filters.todayOnly; if (filters.todayOnly) filters.overdueOnly = false; renderLeadsSection(); });
     document.getElementById("clearFiltersBtn").addEventListener("click", clearAllFilters);
     document.getElementById("emptyResetFiltersBtn").addEventListener("click", clearAllFilters);
-    document.getElementById("overdueRepFilter").addEventListener("change", (e) => {
-      filters.overdueTabRep = e.target.value;
-      renderOverdueTab();
-    });
+    document.getElementById("overdueRepFilter").addEventListener("change", (e) => { filters.overdueTabRep = e.target.value; renderOverdueTab(); });
 
     // Doughnut toggle
     document.getElementById("distAreaBtn").addEventListener("click", () => {
@@ -2562,28 +2258,23 @@
     document.getElementById("leadForm").addEventListener("submit", handleSaveLead);
     document.getElementById("addNoteForm").addEventListener("submit", handleAddNote);
     document.getElementById("targetForm").addEventListener("submit", handleSaveTarget);
-    document.getElementById("addRepForm").addEventListener("submit", handleAddRep);
+    document.getElementById("addUserForm").addEventListener("submit", handleAddUserSubmit);
 
-    // Supabase settings form
+    // Supabase settings modal
     document.getElementById("supabaseForm").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (!isAdmin()) return;
       const btn = document.getElementById("sbConnectBtn");
       const url = document.getElementById("sbUrlInput").value.trim();
       const key = document.getElementById("sbKeyInput").value.trim();
       await withButtonLoading(btn, async () => {
-        const ok = await connectSupabase(url, key, true);
-        if (ok) closeModal("supabaseModal");
-      }, "جاري الاختبار...");
-    });
-    document.getElementById("sbDisconnectBtn").addEventListener("click", () => {
-      localStorage.removeItem(SB_CONFIG_KEY);
-      isCloudMode = false;
-      supabaseClient = null;
-      state = loadState();
-      updateSyncBadge("local", "محلي");
-      closeModal("supabaseModal");
-      renderAll();
-      showToast("تم فصل الاتصال والعودة للوضع المحلي.", "info");
+        saveSupabaseConfig(url, key);
+        supabaseClient = null;
+        ensureSupabaseClient();
+        closeModal("supabaseModal");
+        await loadAllDataFromSupabase();
+        showToast("تم تحديث إعدادات Supabase.");
+      });
     });
 
     // Quick Paste Modal
@@ -2591,14 +2282,51 @@
     document.getElementById("confirmPasteImportBtn").addEventListener("click", confirmPasteImport);
     document.getElementById("fillPasteExampleBtn").addEventListener("click", () => {
       document.getElementById("pasteTextarea").value = [
-        `طارق فوزي عبد المجيد\t+20 109-988-7766\tالكوامل\t2200000\tجديد\tأحمد محمود\t${addDaysISO(2)}`,
+        `طارق فوزي عبد المجيد\t+20 109-988-7766\tالكوامل\t2200000\tجديد\t\t${addDaysISO(2)}`,
         `دعاء سعيد حسن\t00201233445511\tمول uptown\t4100000\tمتابعة\t\t${addDaysISO(0)}`,
-        `محمود مكرر للتجربة\t+201012457890\tالكوامل\t2000000\tجديد\tكريم السيد\t${addDaysISO(1)}`,
       ].join("\n");
       updatePastePreview();
     });
 
-    // Escape closes modals & popovers
+    // JSON import (Admin only)
+    document.getElementById("jsonFileInput").addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (file && isAdmin()) {
+        const reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            const parsed = JSON.parse(String(reader.result));
+            const candidate = parsed.data?.leads ? parsed.data.leads : parsed.leads || [];
+            if (!Array.isArray(candidate) || candidate.length === 0) throw new Error("لا توجد بيانات عملاء صالحة");
+            const inserts = candidate
+              .filter((l) => !findDuplicateLeadByPhone(l.phone))
+              .map((l) => ({
+                name: l.name,
+                phone: normalizeEgyptianPhone(l.phone),
+                area: l.area || "غير محدد",
+                budget: Number(l.budget) || 0,
+                stage: l.stage || "new",
+                rep_id: getNextRoundRobinRepId() || null,
+                priority: l.priority || "medium",
+                source: l.source || "استيراد JSON",
+                next_follow_up: l.nextFollowUp || null,
+              }));
+            if (inserts.length > 0) {
+              const { error } = await supabaseClient.from("leads").insert(inserts);
+              if (error) throw error;
+            }
+            await loadAllDataFromSupabase(true);
+            showToast(`تم استيراد ${inserts.length} عميل جديد.`);
+          } catch (err) {
+            showToast(`خطأ في استيراد JSON: ${err.message}`, "error");
+          }
+        };
+        reader.readAsText(file, "UTF-8");
+      }
+      e.target.value = "";
+    });
+
+    // Escape closes modals
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => closeModal(m.id));
@@ -2616,16 +2344,39 @@
     });
     populateStaticSelects();
     bindEvents();
-    renderAll();
 
-    // Auto-reconnect Supabase if previously configured
     const cfg = getSupabaseConfig();
-    if (cfg && cfg.url && cfg.key) {
-      await connectSupabase(cfg.url, cfg.key, false);
+    if (cfg) {
+      document.getElementById("loginSbUrlInput").value = cfg.url || "";
+      document.getElementById("loginSbKeyInput").value = cfg.key || "";
     } else {
-      updateSyncBadge("local", "محلي");
+      // Open config panel on first visit so admin can paste Project URL & Anon Key
+      document.getElementById("loginSbConfigPanel").classList.remove("hidden");
+      showAuthScreen();
+      return;
     }
-    refreshIcons();
+
+    const client = ensureSupabaseClient();
+    if (!client) {
+      showAuthScreen();
+      return;
+    }
+
+    // Check existing session before showing login form
+    document.getElementById("loginForm").classList.add("hidden");
+    document.getElementById("authCheckingBox").classList.remove("hidden");
+
+    try {
+      const { data: { session } } = await client.auth.getSession();
+      if (session?.user) {
+        await verifyProfileAndEnter(session.user);
+      } else {
+        showAuthScreen();
+      }
+    } catch (err) {
+      console.error("Session check error:", err);
+      showAuthScreen();
+    }
   }
 
   if (document.readyState === "loading") {
