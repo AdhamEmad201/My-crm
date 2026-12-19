@@ -559,7 +559,7 @@
     try {
       setGlobalLoading(true, "جاري الاتصال بـ Supabase...");
       const client = window.supabase.createClient(url, key);
-      const { data: repsData, error: repsErr } = await client.from("sales_reps").select("*").order("created_at");
+      const { data: repsData, error: repsErr } = await client.from("profiles").select("*").order("created_at");
       if (repsErr) throw repsErr;
 
       const { data: leadsData, error: leadsErr } = await client.from("leads").select("*, lead_notes(*)").order("created_at", { ascending: false });
@@ -573,7 +573,10 @@
 
       state.reps = (repsData || []).map((r) => ({
         id: r.id,
-        name: r.name,
+        name: r.full_name || r.name || r.email || "مندوب",
+        email: r.email || "",
+        role: r.role || "sales",
+        monthly_target: Number(r.monthly_target) || 0,
         is_active: r.is_active !== false,
         lastAssignedAt: r.last_assigned_at ? new Date(r.last_assigned_at).getTime() : 0,
       }));
@@ -634,7 +637,7 @@
         const cfg = getSupabaseConfig();
         if (cfg) connectSupabase(cfg.url, cfg.key, false);
       })
-      .on("postgres_changes", { event: "*", schema: "public", table: "sales_reps" }, () => {
+      .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, () => {
         const cfg = getSupabaseConfig();
         if (cfg) connectSupabase(cfg.url, cfg.key, false);
       })
@@ -2179,7 +2182,7 @@
 
     try {
       if (isCloudMode && supabaseClient) {
-        await supabaseClient.from("sales_reps").update({ is_active: nextVal }).eq("id", repId);
+        await supabaseClient.from("profiles").update({ is_active: nextVal }).eq("id", repId);
       }
       saveLocalState();
       renderRepsModalList();
@@ -2241,7 +2244,11 @@
     await withButtonLoading(btn, async () => {
       const newRep = { id: generateId("rep"), name, is_active: true, lastAssignedAt: 0 };
       if (isCloudMode && supabaseClient) {
-        const { data, error } = await supabaseClient.from("sales_reps").insert({ name, is_active: true }).select().single();
+        const { data, error } = await supabaseClient
+          .from("profiles")
+          .insert({ full_name: name, role: "sales", is_active: true })
+          .select()
+          .single();
         if (error) throw error;
         newRep.id = data.id;
       }
@@ -2274,7 +2281,7 @@
       }
     });
     if (isCloudMode && supabaseClient) {
-      await supabaseClient.from("sales_reps").delete().eq("id", repId);
+      await supabaseClient.from("profiles").delete().eq("id", repId);
     }
     saveLocalState();
     renderRepsModalList();

@@ -1,25 +1,33 @@
 -- ============================================================================
 -- Real Estate Sales CRM & Team Leader Dashboard — Supabase Upgrade Migration
+-- Aligned with existing `public.profiles` table:
+--   id, full_name, email, role ('admin' | 'sales'), monthly_target, is_active, created_at
 -- Safe to run multiple times (idempotent) in Supabase SQL Editor.
 -- ============================================================================
 
 create extension if not exists "pgcrypto";
 
--- 1. Sales Reps (Team Members) with is_active for Round-Robin auto-assignment
-create table if not exists public.sales_reps (
+-- 1. Profiles (Sales Team Members & Admins)
+create table if not exists public.profiles (
   id uuid primary key default gen_random_uuid(),
-  name text not null,
+  full_name text not null,
   email text unique,
-  role text not null default 'rep' check (role in ('admin', 'rep')),
+  role text not null default 'sales' check (role in ('admin', 'sales')),
+  monthly_target numeric(14, 2) not null default 0,
   is_active boolean not null default true,
   last_assigned_at timestamptz,
   created_at timestamptz not null default now()
 );
 
-alter table public.sales_reps
+-- Safely ensure required columns exist on an already-created public.profiles table
+alter table public.profiles
+  add column if not exists full_name text,
+  add column if not exists email text,
+  add column if not exists role text not null default 'sales',
+  add column if not exists monthly_target numeric(14, 2) not null default 0,
   add column if not exists is_active boolean not null default true,
   add column if not exists last_assigned_at timestamptz,
-  add column if not exists role text not null default 'rep';
+  add column if not exists created_at timestamptz not null default now();
 
 -- 2. Leads Table with normalized Egyptian phone (01xxxxxxxxx)
 create table if not exists public.leads (
@@ -30,7 +38,7 @@ create table if not exists public.leads (
   area text not null default 'غير محدد',
   budget numeric(14, 2) not null default 0,
   stage text not null default 'new' check (stage in ('new', 'contacted', 'followup', 'meeting', 'won', 'lost')),
-  rep_id uuid references public.sales_reps(id) on delete set null,
+  rep_id uuid references public.profiles(id) on delete set null,
   priority text not null default 'medium' check (priority in ('high', 'medium', 'low')),
   source text not null default 'إعلانات فيسبوك',
   next_follow_up date,
@@ -90,7 +98,7 @@ create trigger trg_leads_before_write
 before insert or update on public.leads
 for each row execute function public.leads_before_write();
 
--- Index for fast duplicate lookup
+-- Indexes for fast lookup & duplicate checking
 create index if not exists idx_leads_phone_normalized on public.leads (phone_normalized);
 create index if not exists idx_leads_stage on public.leads (stage);
 create index if not exists idx_leads_rep_id on public.leads (rep_id);
@@ -124,7 +132,7 @@ insert into public.app_settings (id, target_amount, target_deals)
 values (1, 25000000, 8)
 on conflict (id) do nothing;
 
--- 5. Round-Robin Helper (excludes inactive reps where is_active = false)
+-- 5. Round-Robin Helper (excludes inactive profiles where is_active = false)
 create or replace function public.next_round_robin_rep()
 returns uuid
 language plpgsql
@@ -134,13 +142,13 @@ declare
   chosen_id uuid;
 begin
   select id into chosen_id
-  from public.sales_reps
+  from public.profiles
   where is_active = true
   order by coalesce(last_assigned_at, '1970-01-01'::timestamptz) asc, created_at asc
   limit 1;
 
   if chosen_id is not null then
-    update public.sales_reps
+    update public.profiles
     set last_assigned_at = now()
     where id = chosen_id;
   end if;
@@ -150,13 +158,13 @@ end;
 $$;
 
 -- 6. Row Level Security (Authenticated team access)
-alter table public.sales_reps enable row level security;
+alter table public.profiles enable row level security;
 alter table public.leads enable row level security;
 alter table public.lead_notes enable row level security;
 alter table public.app_settings enable row level security;
 
-drop policy if exists "Team full access sales_reps" on public.sales_reps;
-create policy "Team full access sales_reps" on public.sales_reps
+drop policy if exists "Team full access profiles" on public.profiles;
+create policy "Team full access profiles" on public.profiles
   for all to authenticated using (true) with check (true);
 
 drop policy if exists "Team full access leads" on public.leads;
@@ -190,8 +198,8 @@ begin
 
   if not exists (
     select 1 from pg_publication_tables
-    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'sales_reps'
+    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'profiles'
   ) then
-    alter publication supabase_realtime add table public.sales_reps;
+    alter publication supabase_realtime add table public.profiles;
   end if;
 end $$;
