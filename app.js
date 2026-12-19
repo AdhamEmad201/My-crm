@@ -964,6 +964,9 @@
             <td class="px-4 py-3 whitespace-nowrap">${followUpHtml}${quickRescheduleHtml}</td>
             <td class="px-4 py-3 whitespace-nowrap">
               <div class="flex items-center justify-center gap-1.5">
+                <button type="button" data-action-call="${lead.id}" class="btn-ghost w-8 h-8 rounded-lg flex items-center justify-center hover:border-[#B08D57] hover:text-[#B08D57]" title="تسجيل مكالمة">
+                  <i data-lucide="phone-call" class="w-3.5 h-3.5 text-[#B08D57]"></i>
+                </button>
                 <button type="button" data-wa-picker="${lead.id}" class="btn-whatsapp w-8 h-8 rounded-lg flex items-center justify-center" title="قوالب واتساب">
                   <i data-lucide="message-circle" class="w-4 h-4"></i>
                 </button>
@@ -1022,6 +1025,9 @@
                       </span>
                     </div>
                     <div class="flex items-center justify-end gap-1 mt-2">
+                      <button type="button" data-action-call="${lead.id}" class="btn-ghost w-6 h-6 rounded flex items-center justify-center hover:border-[#B08D57]" title="تسجيل مكالمة">
+                        <i data-lucide="phone-call" class="w-3 h-3 text-[#B08D57]"></i>
+                      </button>
                       <button type="button" data-wa-picker="${lead.id}" class="btn-whatsapp w-6 h-6 rounded flex items-center justify-center" title="واتساب">
                         <i data-lucide="message-circle" class="w-3 h-3"></i>
                       </button>
@@ -1144,7 +1150,10 @@
 
             <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-theme">
               <select class="stage-select ${stage.cssClass}" data-inline-stage="${lead.id}">${stageOptions}</select>
-              <div class="flex items-center gap-1.5">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <button type="button" data-action-call="${lead.id}" class="btn-ghost h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-bold hover:border-[#B08D57] hover:text-[#B08D57]" title="تسجيل مكالمة">
+                  <i data-lucide="phone-call" class="w-3.5 h-3.5 text-[#B08D57]"></i><span>تسجيل مكالمة</span>
+                </button>
                 <button type="button" data-wa-picker="${lead.id}" class="btn-whatsapp h-8 px-3 rounded-lg flex items-center gap-1.5 text-xs font-bold">
                   <i data-lucide="message-circle" class="w-3.5 h-3.5"></i><span>قوالب واتساب</span>
                 </button>
@@ -1930,6 +1939,128 @@
     });
   }
 
+  // ==================== CALL OUTCOMES MODAL (تسجيل مكالمة) ====================
+  function openCallOutcomeModal(leadId) {
+    const lead = state.leads.find((l) => l.id === leadId);
+    if (!lead) return;
+
+    document.getElementById("callLeadId").value = lead.id;
+    document.getElementById("selectedCallOutcome").value = "";
+    document.getElementById("callModalLeadName").textContent = `${lead.name} • ${lead.area}`;
+    const normPhone = normalizeEgyptianPhone(lead.phone) || lead.phone;
+    document.getElementById("callModalLeadPhone").textContent = normPhone;
+    document.getElementById("callModalTelLink").href = `tel:${normPhone}`;
+
+    // Reset default inputs
+    const tomorrow = addDaysISO(1);
+    document.getElementById("callInterestedDate").value = tomorrow;
+    document.getElementById("callInterestedNote").value = "";
+    document.getElementById("callVisitDate").value = tomorrow;
+    document.getElementById("callVisitTime").value = "14:00";
+    const defaultRetry = document.querySelector('input[name="noAnswerRetryDays"][value="1"]');
+    if (defaultRetry) defaultRetry.checked = true;
+    const defaultReason = document.querySelector('input[name="notInterestedReason"][value="غير مهتم"]');
+    if (defaultReason) defaultReason.checked = true;
+
+    document.getElementById("callOutcomeError").classList.add("hidden");
+    document.getElementById("saveCallOutcomeBtn").disabled = true;
+
+    // Clear active styles & hide panels
+    document.querySelectorAll(".call-outcome-btn").forEach((b) => {
+      b.classList.remove("ring-2", "ring-[#B08D57]", "ring-offset-2", "dark:ring-offset-[#1a1816]");
+    });
+    ["callPanelNoAnswer", "callPanelInterested", "callPanelSiteVisit", "callPanelNotInterested"].forEach((id) => {
+      document.getElementById(id).classList.add("hidden");
+    });
+
+    openModal("callOutcomeModal");
+  }
+
+  function selectCallOutcome(outcome) {
+    document.getElementById("selectedCallOutcome").value = outcome;
+    document.getElementById("callOutcomeError").classList.add("hidden");
+    document.getElementById("saveCallOutcomeBtn").disabled = false;
+
+    document.querySelectorAll(".call-outcome-btn").forEach((b) => {
+      const isSelected = b.dataset.callOutcome === outcome;
+      b.classList.toggle("ring-2", isSelected);
+      b.classList.toggle("ring-[#B08D57]", isSelected);
+      b.classList.toggle("ring-offset-2", isSelected);
+      b.classList.toggle("dark:ring-offset-[#1a1816]", isSelected);
+    });
+
+    document.getElementById("callPanelNoAnswer").classList.toggle("hidden", outcome !== "no_answer");
+    document.getElementById("callPanelInterested").classList.toggle("hidden", outcome !== "interested");
+    document.getElementById("callPanelSiteVisit").classList.toggle("hidden", outcome !== "site_visit");
+    document.getElementById("callPanelNotInterested").classList.toggle("hidden", outcome !== "not_interested");
+  }
+
+  async function handleSaveCallOutcome(e) {
+    e.preventDefault();
+    const leadId = document.getElementById("callLeadId").value;
+    const outcome = document.getElementById("selectedCallOutcome").value;
+    const errBox = document.getElementById("callOutcomeError");
+    const submitBtn = document.getElementById("saveCallOutcomeBtn");
+
+    errBox.classList.add("hidden");
+    const lead = state.leads.find((l) => l.id === leadId);
+    if (!lead || !outcome) {
+      errBox.textContent = "يرجى اختيار نتيجة المكالمة أولاً.";
+      errBox.classList.remove("hidden");
+      return;
+    }
+
+    const patch = {};
+    let noteText = "";
+
+    if (outcome === "no_answer") {
+      const retryDays = Number(document.querySelector('input[name="noAnswerRetryDays"]:checked')?.value || 1);
+      const nextDate = addDaysISO(retryDays);
+      patch.next_follow_up = nextDate;
+      noteText = `نتيجة المكالمة: لم يرد — تم جدولة المتابعة القادمة في ${formatDateArabic(nextDate)}`;
+    } else if (outcome === "interested") {
+      const nextDate = document.getElementById("callInterestedDate").value || addDaysISO(1);
+      const details = document.getElementById("callInterestedNote").value.trim();
+      patch.next_follow_up = nextDate;
+      if (lead.stage === "new" || lead.stage === "contacted") {
+        patch.stage = "followup";
+      }
+      noteText = `نتيجة المكالمة: مهتم وطلب تفاصيل — متابعة في ${formatDateArabic(nextDate)}${details ? `\nالتفاصيل: ${details}` : ""}`;
+    } else if (outcome === "site_visit") {
+      const visitDate = document.getElementById("callVisitDate").value;
+      const visitTime = document.getElementById("callVisitTime").value;
+      if (!visitDate || !visitTime) {
+        errBox.textContent = "يرجى تحديد تاريخ ووقت المعاينة.";
+        errBox.classList.remove("hidden");
+        return;
+      }
+      patch.stage = "meeting";
+      patch.next_follow_up = visitDate;
+      noteText = `نتيجة المكالمة: تم تحديد معاينة يوم ${formatDateArabic(visitDate)} الساعة ${visitTime}`;
+    } else if (outcome === "not_interested") {
+      const reason = document.querySelector('input[name="notInterestedReason"]:checked')?.value || "غير مهتم";
+      patch.stage = "lost";
+      patch.next_follow_up = null;
+      noteText = `نتيجة المكالمة: ${reason} — تم إغلاق العميل كـ مرفوض وإلغاء المتابعة القادمة.`;
+    }
+
+    await withButtonLoading(submitBtn, async () => {
+      try {
+        await cloudUpdateLead(lead.id, patch);
+
+        if (patch.stage !== undefined) lead.stage = patch.stage;
+        if ("next_follow_up" in patch) lead.nextFollowUp = patch.next_follow_up || "";
+
+        recordNoteLocalAndCloud(lead, noteText, "system");
+        closeModal("callOutcomeModal");
+        renderAll();
+        showToast("تم تسجيل المكالمة وتحديث حالة العميل");
+      } catch (err) {
+        showToast(friendlyError(err, "تعذّر حفظ نتيجة المكالمة، حاول مرة أخرى."), "error");
+      }
+    }, "جاري الحفظ...");
+  }
+
   // ==================== EXPORT / IMPORT / BULK PASTE ====================
   function triggerDownload(content, filename, mimeType) {
     const blob = new Blob([content], { type: mimeType });
@@ -2196,6 +2327,10 @@
         closeModal(e.target.id);
         return;
       }
+      const callBtn = e.target.closest("[data-action-call]");
+      if (callBtn) openCallOutcomeModal(callBtn.dataset.actionCall);
+      const outcomeBtn = e.target.closest("[data-call-outcome]");
+      if (outcomeBtn) selectCallOutcome(outcomeBtn.dataset.callOutcome);
       const editBtn = e.target.closest("[data-action-edit]");
       if (editBtn) openEditLeadModal(editBtn.dataset.actionEdit);
       const noteBtn = e.target.closest("[data-action-note]");
@@ -2288,6 +2423,7 @@
     // Forms
     document.getElementById("leadForm").addEventListener("submit", handleSaveLead);
     document.getElementById("addNoteForm").addEventListener("submit", handleAddNote);
+    document.getElementById("callOutcomeForm").addEventListener("submit", handleSaveCallOutcome);
     document.getElementById("targetForm").addEventListener("submit", handleSaveTarget);
     document.getElementById("addUserForm").addEventListener("submit", handleAddUserSubmit);
 
