@@ -428,6 +428,7 @@
     document.getElementById("authGate").classList.add("hidden");
     document.getElementById("appShell").classList.remove("hidden");
     applyRoleBasedUI();
+    switchTab(activeTab || "overview");
     refreshIcons();
   }
 
@@ -446,9 +447,14 @@
       badge.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/15 text-sky-700 dark:text-sky-300 shrink-0";
     }
 
-    // Strictly hide all Admin-only UI elements from sales users
+    // Strictly hide Admin-only UI elements from sales users without unhiding inactive tab sections
     document.querySelectorAll('[data-admin-only="true"]').forEach((el) => {
-      el.classList.toggle("hidden", !admin);
+      if (el.id && el.id.startsWith("tab-")) {
+        const shouldHide = !admin || el.id !== `tab-${activeTab}`;
+        el.classList.toggle("hidden", shouldHide);
+      } else {
+        el.classList.toggle("hidden", !admin);
+      }
     });
 
     // If a sales user somehow was on an admin tab, force back to overview
