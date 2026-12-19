@@ -10,6 +10,10 @@
   const SB_CONFIG_KEY = "eg_realestate_crm_supabase_cfg";
   const PAGE_SIZE = 50;
 
+  // ضع بيانات مشروعك هنا لتعمل اللوحة مباشرة على كل الأجهزة بدون أي إعدادات
+  const SUPABASE_URL = "";
+  const SUPABASE_KEY = "";
+
   // Pipeline Stages Configuration
   const STAGES = [
     { id: "new", label: "جديد", cssClass: "stage-new", color: "#3b82f6" },
@@ -347,8 +351,37 @@
     }
   }
 
+  // ==================== FRIENDLY ERROR MAPPER ====================
+  function friendlyError(err, fallback = "حدث خطأ، حاول مرة أخرى.") {
+    console.error("CRM Error:", err);
+    const msg = String(err?.message || "").toLowerCase();
+    if (msg.includes("permission") || msg.includes("policy") || msg.includes("not authorized") || msg.includes("rls")) {
+      return "ليس لديك صلاحية لهذا الإجراء.";
+    }
+    if (msg.includes("network") || msg.includes("fetch") || msg.includes("failed to fetch")) {
+      return "تعذّر الاتصال بالخادم، تحقق من اتصال الإنترنت.";
+    }
+    if (msg.includes("duplicate") || msg.includes("unique")) {
+      return "هذه البيانات مسجلة مسبقاً.";
+    }
+    if (msg.includes("supabase") || msg.includes("schema cache") || msg.includes("profiles") || msg.includes("lead_notes") || msg.includes("public.")) {
+      return fallback;
+    }
+    return fallback;
+  }
+
+  // Scope leads strictly to current rep when role !== 'admin'
+  function getVisibleLeads() {
+    if (isAdmin()) return state.leads;
+    if (!currentProfile?.id) return [];
+    return state.leads.filter((l) => l.repId === currentProfile.id);
+  }
+
   // ==================== SUPABASE CONFIG & CLIENT ====================
   function getSupabaseConfig() {
+    if (SUPABASE_URL && SUPABASE_KEY) {
+      return { url: SUPABASE_URL, key: SUPABASE_KEY };
+    }
     try {
       const raw = localStorage.getItem(SB_CONFIG_KEY);
       return raw ? JSON.parse(raw) : null;
@@ -426,23 +459,24 @@
 
   // ==================== AUTHENTICATION FLOW ====================
   function translateAuthError(err) {
+    console.error("Auth error:", err);
     const msg = (err?.message || "").toLowerCase();
     if (msg.includes("invalid login credentials")) {
       return "البريد الإلكتروني أو كلمة المرور غير صحيحة.";
     }
     if (msg.includes("email not confirmed")) {
-      return "لم يتم تأكيد البريد الإلكتروني بعد. عطّل خيار Confirm email في إعدادات Supabase Auth.";
+      return "هذا الحساب قيد التفعيل، يرجى التواصل مع مدير الفريق.";
     }
     if (msg.includes("network") || msg.includes("fetch")) {
-      return "تعذّر الاتصال بخادم Supabase. تحقق من الإنترنت وإعدادات المشروع.";
+      return "تعذّر الاتصال بالخادم. تحقق من الإنترنت وحاول مرة أخرى.";
     }
-    return err?.message || "حدث خطأ أثناء تسجيل الدخول.";
+    return "تعذّر تسجيل الدخول، حاول مرة أخرى.";
   }
 
   async function verifyProfileAndEnter(user) {
     const client = ensureSupabaseClient();
     if (!client || !user) {
-      showAuthScreen("يرجى إعداد بيانات اتصال Supabase أولاً.");
+      showAuthScreen("تعذّر الاتصال بالنظام حالياً، تواصل مع مدير الفريق.");
       return false;
     }
 
@@ -455,13 +489,13 @@
     if (error) {
       console.error("Profile fetch error:", error);
       await client.auth.signOut();
-      showAuthScreen("تعذّر قراءة ملف المستخدم من جدول profiles: " + error.message);
+      showAuthScreen("حدث خطأ أثناء التحقق من الحساب، حاول مرة أخرى.");
       return false;
     }
 
     if (!profile) {
       await client.auth.signOut();
-      showAuthScreen("لم يتم العثور على ملف هذا المستخدم في جدول profiles. تواصل مع مدير الفريق.");
+      showAuthScreen("لم يتم تفعيل هذا الحساب بعد. تواصل مع مدير الفريق.");
       return false;
     }
 
@@ -494,8 +528,7 @@
 
     const cfg = getSupabaseConfig();
     if (!cfg || !cfg.url || !cfg.key) {
-      document.getElementById("loginSbConfigPanel").classList.remove("hidden");
-      showLoginError("يرجى إدخال Project URL و Anon Public Key الخاص بمشروع Supabase أولاً.");
+      showLoginError("النظام غير مهيأ للاتصال حالياً، يرجى التواصل مع مدير الفريق.");
       return;
     }
 
@@ -602,14 +635,14 @@
         };
       }
 
-      document.getElementById("syncStatusText").textContent = "Supabase متصل";
+      document.getElementById("syncStatusText").textContent = "متصل";
       document.getElementById("syncStatusDot").className = "w-1.5 h-1.5 rounded-full bg-emerald-500";
       renderAll();
     } catch (err) {
       console.error("Load error:", err);
-      document.getElementById("syncStatusText").textContent = "خطأ مزامنة";
+      document.getElementById("syncStatusText").textContent = "غير متصل";
       document.getElementById("syncStatusDot").className = "w-1.5 h-1.5 rounded-full bg-red-500";
-      showToast(`خطأ في تحميل البيانات: ${err.message}`, "error");
+      showToast(friendlyError(err, "تعذّر تحميل البيانات، حاول مرة أخرى."), "error");
     } finally {
       if (!silent) setGlobalLoading(false);
     }
@@ -700,11 +733,12 @@
 
   // ==================== RENDER KPIs ====================
   function renderKPIs() {
-    const total = state.leads.length;
-    const active = state.leads.filter((l) => !isLeadClosed(l)).length;
-    const todayCount = state.leads.filter(isLeadToday).length;
-    const overdueCount = state.leads.filter(isLeadOverdue).length;
-    const wonLeads = state.leads.filter((l) => l.stage === "won");
+    const visibleLeads = getVisibleLeads();
+    const total = visibleLeads.length;
+    const active = visibleLeads.filter((l) => !isLeadClosed(l)).length;
+    const todayCount = visibleLeads.filter(isLeadToday).length;
+    const overdueCount = visibleLeads.filter(isLeadOverdue).length;
+    const wonLeads = visibleLeads.filter((l) => l.stage === "won");
     const closedCount = wonLeads.length;
     const closedVolume = wonLeads.reduce((sum, l) => sum + (Number(l.budget) || 0), 0);
     const convRate = total > 0 ? ((closedCount / total) * 100).toFixed(1) : "0";
@@ -717,14 +751,23 @@
     document.getElementById("kpiConversionRate").textContent = `${convRate}%`;
     document.getElementById("kpiClosedSub").textContent = `${closedCount.toLocaleString("ar-EG")} صفقة مغلقة`;
 
-    const targetAmt = Number(state.target.amount) || 0;
+    const targetLabelEl = document.getElementById("kpiTargetLabel");
+    if (targetLabelEl) targetLabelEl.textContent = isAdmin() ? "الهدف الشهري" : "الهدف الشخصي";
+
+    const targetAmt = isAdmin()
+      ? Number(state.target.amount) || 0
+      : Number(currentProfile?.monthly_target) || 0;
     const targetDeals = Number(state.target.deals) || 1;
     const displayPct = targetAmt > 0 ? Math.round((closedVolume / targetAmt) * 100) : Math.round((closedCount / targetDeals) * 100);
 
     document.getElementById("kpiTargetPct").textContent = `${displayPct}%`;
-    document.getElementById("kpiTargetDeals").textContent = `${closedCount} / ${targetDeals} صفقة`;
+    document.getElementById("kpiTargetDeals").textContent = isAdmin()
+      ? `${closedCount} / ${targetDeals} صفقة`
+      : `${closedCount} صفقة مغلقة`;
     document.getElementById("kpiTargetBar").style.width = `${Math.min(100, Math.max(0, displayPct))}%`;
-    document.getElementById("kpiTargetAmount").textContent = `${formatCompactEGP(closedVolume)} / ${formatCompactEGP(targetAmt)}`;
+    document.getElementById("kpiTargetAmount").textContent = targetAmt > 0
+      ? `${formatCompactEGP(closedVolume)} / ${formatCompactEGP(targetAmt)}`
+      : formatCompactEGP(closedVolume);
 
     const badge = document.getElementById("overdueTabBadge");
     const banner = document.getElementById("overdueAlertBanner");
@@ -747,7 +790,7 @@
     const q = filters.search.trim().toLowerCase();
     const qNormPhone = normalizeEgyptianPhone(q);
 
-    const list = state.leads.filter((lead) => {
+    const list = getVisibleLeads().filter((lead) => {
       if (q) {
         const hay = `${lead.name} ${lead.phone} ${lead.area} ${lead.source || ""} ${getRepName(lead.repId)}`.toLowerCase();
         const phoneHit = qNormPhone.length >= 3 && normalizeEgyptianPhone(lead.phone).includes(qNormPhone);
@@ -819,7 +862,7 @@
     updateFilterChipsUI();
     const list = getFilteredLeads();
     document.getElementById("resultsCountLabel").textContent =
-      `عرض ${list.length.toLocaleString("ar-EG")} من ${state.leads.length.toLocaleString("ar-EG")} عميل`;
+      `عرض ${list.length.toLocaleString("ar-EG")} من ${getVisibleLeads().length.toLocaleString("ar-EG")} عميل`;
 
     document.getElementById("tableViewWrapper").classList.toggle("hidden", currentView !== "table");
     document.getElementById("kanbanViewWrapper").classList.toggle("hidden", currentView !== "kanban");
@@ -1042,8 +1085,8 @@
     const container = document.getElementById("overdueListContainer");
     const emptyState = document.getElementById("overdueEmptyState");
 
-    const list = state.leads
-      .filter((lead) => isLeadOverdue(lead) && (filters.overdueTabRep === "all" || lead.repId === filters.overdueTabRep))
+    const list = getVisibleLeads()
+      .filter((lead) => isLeadOverdue(lead) && (!isAdmin() || filters.overdueTabRep === "all" || lead.repId === filters.overdueTabRep))
       .sort((a, b) => (a.nextFollowUp || "").localeCompare(b.nextFollowUp || ""));
 
     if (list.length === 0) {
@@ -1383,7 +1426,7 @@
       renderUsersTab();
       showToast(`تم تحديث صلاحية «${p.full_name}» إلى ${newRole === "admin" ? "مدير (admin)" : "مندوب (sales)"}.`);
     } catch (err) {
-      showToast(`تعذّر تحديث الصلاحية: ${err.message}`, "error");
+      showToast(friendlyError(err, "تعذّر تحديث الصلاحية، حاول مرة أخرى."), "error");
       renderUsersTab();
     }
   }
@@ -1424,7 +1467,7 @@
       renderAll();
       showToast(nextVal ? `تم تفعيل حساب «${p.full_name}».` : `تم إيقاف حساب «${p.full_name}» واستبعاده من Round-Robin.`, "info");
     } catch (err) {
-      showToast(`تعذّر التحديث: ${err.message}`, "error");
+      showToast(friendlyError(err, "تعذّر التحديث، حاول مرة أخرى."), "error");
     }
   }
 
@@ -1452,7 +1495,7 @@
       await loadAllDataFromSupabase(true);
       showToast(`تم حذف ملف «${p.full_name}».`, "info");
     } catch (err) {
-      showToast(`تعذّر الحذف: ${err.message}`, "error");
+      showToast(friendlyError(err, "تعذّر الحذف، حاول مرة أخرى."), "error");
     }
   }
 
@@ -1747,7 +1790,7 @@
         closeModal("leadModal");
         renderAll();
       } catch (err) {
-        showToast(`فشل الحفظ: ${err.message}`, "error");
+        showToast(friendlyError(err, "فشل حفظ البيانات، حاول مرة أخرى."), "error");
       }
     });
   }
@@ -1766,7 +1809,7 @@
       renderAll();
       showToast("تم حذف العميل.", "info");
     } catch (err) {
-      showToast(`فشل الحذف: ${err.message}`, "error");
+      showToast(friendlyError(err, "فشل الحذف، حاول مرة أخرى."), "error");
     }
   }
 
@@ -1783,7 +1826,7 @@
       renderAll();
       showToast(`تم نقل «${lead.name}» إلى مرحلة «${newLabel}».`);
     } catch (err) {
-      showToast(`تعذّر تحديث المرحلة: ${err.message}`, "error");
+      showToast(friendlyError(err, "تعذّر تحديث المرحلة، حاول مرة أخرى."), "error");
       loadAllDataFromSupabase(true);
     }
   }
@@ -1801,7 +1844,7 @@
       renderAll();
       showToast(`تمت جدولة متابعة «${lead.name}» لـ ${label}.`);
     } catch (err) {
-      showToast(`تعذّر تحديث الموعد: ${err.message}`, "error");
+      showToast(friendlyError(err, "تعذّر تحديث الموعد، حاول مرة أخرى."), "error");
     }
   }
 
@@ -2011,7 +2054,7 @@
       updatePastePreview();
       closeModal("pasteModal");
       await loadAllDataFromSupabase(true);
-      showToast(`تم استيراد ${valid.length} عميل بنجاح إلى Supabase!`);
+      showToast(`تم استيراد ${valid.length} عميل بنجاح!`);
     }, "جاري الاستيراد...");
   }
 
@@ -2070,24 +2113,6 @@
       icon.setAttribute("data-lucide", isPass ? "eye-off" : "eye");
       refreshIcons();
     });
-    document.getElementById("toggleLoginSbConfigBtn").addEventListener("click", () => {
-      const panel = document.getElementById("loginSbConfigPanel");
-      panel.classList.toggle("hidden");
-    });
-    document.getElementById("saveLoginSbConfigBtn").addEventListener("click", () => {
-      const url = document.getElementById("loginSbUrlInput").value.trim();
-      const key = document.getElementById("loginSbKeyInput").value.trim();
-      if (!url || !key) {
-        showLoginError("يرجى إدخال كل من Project URL و Anon Public Key.");
-        return;
-      }
-      saveSupabaseConfig(url, key);
-      supabaseClient = null;
-      hideLoginError();
-      showToast("تم حفظ إعدادات الاتصال، يمكنك الآن تسجيل الدخول.");
-    });
-
-    // Logout button
     document.getElementById("logoutBtn").addEventListener("click", handleLogout);
 
     // Dropdown menu
@@ -2273,7 +2298,7 @@
         ensureSupabaseClient();
         closeModal("supabaseModal");
         await loadAllDataFromSupabase();
-        showToast("تم تحديث إعدادات Supabase.");
+        showToast("تم تحديث إعدادات الاتصال بنجاح.");
       });
     });
 
@@ -2318,7 +2343,7 @@
             await loadAllDataFromSupabase(true);
             showToast(`تم استيراد ${inserts.length} عميل جديد.`);
           } catch (err) {
-            showToast(`خطأ في استيراد JSON: ${err.message}`, "error");
+            showToast(friendlyError(err, "تعذّر استيراد الملف، تأكد من صلاحيته."), "error");
           }
         };
         reader.readAsText(file, "UTF-8");
@@ -2346,13 +2371,8 @@
     bindEvents();
 
     const cfg = getSupabaseConfig();
-    if (cfg) {
-      document.getElementById("loginSbUrlInput").value = cfg.url || "";
-      document.getElementById("loginSbKeyInput").value = cfg.key || "";
-    } else {
-      // Open config panel on first visit so admin can paste Project URL & Anon Key
-      document.getElementById("loginSbConfigPanel").classList.remove("hidden");
-      showAuthScreen();
+    if (!cfg || !cfg.url || !cfg.key) {
+      showAuthScreen("النظام قيد الإعداد، يرجى التواصل مع مدير الفريق.");
       return;
     }
 

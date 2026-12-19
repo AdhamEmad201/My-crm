@@ -145,56 +145,10 @@
         <p class="text-[11px] text-center text-muted leading-relaxed">
           الحسابات تُدار بواسطة مدير الفريق فقط. في حال عدم امتلاكك حساباً، يرجى التواصل مع الإدارة.
         </p>
-
-        <!-- Collapsible Supabase Connection Settings -->
-        <div class="border-t border-theme pt-4">
-          <button
-            type="button"
-            id="toggleLoginSbConfigBtn"
-            class="w-full flex items-center justify-between text-xs font-bold text-secondary hover:text-[#B08D57] transition"
-          >
-            <span class="flex items-center gap-1.5">
-              <i data-lucide="cloud" class="w-4 h-4 text-[#B08D57]"></i>
-              <span>إعدادات اتصال Supabase</span>
-            </span>
-            <i data-lucide="chevron-down" class="w-4 h-4" id="loginSbChevron"></i>
-          </button>
-
-          <div id="loginSbConfigPanel" class="hidden mt-3 space-y-3 pt-2">
-            <div>
-              <label class="block text-[11px] font-bold mb-1 text-muted">Project URL</label>
-              <input
-                type="url"
-                id="loginSbUrlInput"
-                dir="ltr"
-                placeholder="https://xxxx.supabase.co"
-                class="input-field w-full h-9 px-3 rounded-lg text-xs"
-              />
-            </div>
-            <div>
-              <label class="block text-[11px] font-bold mb-1 text-muted">Anon Public Key</label>
-              <input
-                type="text"
-                id="loginSbKeyInput"
-                dir="ltr"
-                placeholder="eyJhbGciOiJIUzI1NiIs..."
-                class="input-field w-full h-9 px-3 rounded-lg text-[11px] font-mono"
-              />
-            </div>
-            <button
-              type="button"
-              id="saveLoginSbConfigBtn"
-              class="btn-ghost w-full h-9 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5"
-            >
-              <i data-lucide="save" class="w-3.5 h-3.5 text-[#B08D57]"></i>
-              <span>حفظ إعدادات الاتصال</span>
-            </button>
-          </div>
-        </div>
       </div>
 
       <p class="text-[11px] text-center text-muted">
-        Executive Real Estate CRM • محمي عبر Supabase Auth
+        Executive Real Estate CRM
       </p>
     </div>
   </section>
@@ -217,10 +171,10 @@
                 <h1 class="text-base sm:text-lg font-extrabold tracking-tight truncate">
                   قيادة المبيعات العقارية
                 </h1>
-                <span id="syncStatusBadge"
+                <span id="syncStatusBadge" data-admin-only="true"
                   class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold surface-subtle text-secondary shrink-0">
                   <span class="w-1.5 h-1.5 rounded-full bg-emerald-500" id="syncStatusDot"></span>
-                  <span id="syncStatusText">Supabase متصل</span>
+                  <span id="syncStatusText">متصل</span>
                 </span>
               </div>
               <p class="text-[11px] text-muted hidden sm:block truncate" id="todayDateLabel">—</p>
@@ -478,7 +432,7 @@
 
         <div class="surface-card rounded-2xl p-4 flex flex-col justify-between gap-2.5 sm:col-span-2 lg:col-span-1">
           <div class="flex items-center justify-between">
-            <span class="text-xs font-semibold text-secondary">الهدف الشهري</span>
+            <span class="text-xs font-semibold text-secondary" id="kpiTargetLabel">الهدف الشهري</span>
             <button type="button" id="editTargetBtn" data-admin-only="true"
               class="text-[11px] font-bold text-[#B08D57] hover:underline flex items-center gap-1"
               title="تعديل الهدف الشهري">
@@ -563,7 +517,7 @@
           </div>
 
           <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-            <select id="filterRep" class="input-field h-9 px-2.5 rounded-xl text-xs">
+            <select id="filterRep" data-admin-only="true" class="input-field h-9 px-2.5 rounded-xl text-xs">
               <option value="all">كل المندوبين</option>
             </select>
             <select id="filterStage" class="input-field h-9 px-2.5 rounded-xl text-xs">
@@ -697,7 +651,7 @@
               يعرض هذا القسم العملاء الذين فات موعد متابعتهم ولم تصل حالتهم إلى «تم التعاقد» أو «مرفوض»، مرتبين من الأكثر تأخيراً.
             </p>
           </div>
-          <div class="flex items-center gap-2 shrink-0">
+          <div class="flex items-center gap-2 shrink-0" data-admin-only="true">
             <select id="overdueRepFilter" class="input-field h-9 px-3 rounded-xl text-xs font-semibold">
               <option value="all">كل المندوبين</option>
             </select>
@@ -873,7 +827,7 @@
     <!-- ===================== FOOTER ===================== -->
     <footer class="border-t border-theme py-4 mt-6">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-muted">
-        <span>نظام CRM العقاري — محمي عبر Supabase Auth & PostgreSQL RLS (`public.profiles`).</span>
+        <span>نظام إدارة المبيعات العقارية — جميع البيانات محفوظة بأمان.</span>
         <span class="tabular-nums">نسخة تنفيذية • Cairo RTL v3</span>
       </div>
     </footer>
@@ -954,7 +908,7 @@
             <label class="block text-xs font-bold mb-1.5 text-secondary">المرحلة</label>
             <select id="leadStage" class="input-field w-full h-10 px-3 rounded-xl text-sm"></select>
           </div>
-          <div>
+          <div data-admin-only="true">
             <label class="block text-xs font-bold mb-1.5 text-secondary">مندوب المبيعات</label>
             <select id="leadRep" class="input-field w-full h-10 px-3 rounded-xl text-sm"></select>
           </div>
