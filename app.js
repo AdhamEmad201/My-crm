@@ -10,9 +10,9 @@
   const SB_CONFIG_KEY = "eg_realestate_crm_supabase_cfg";
   const PAGE_SIZE = 50;
 
-  // ضع بيانات مشروعك هنا لتعمل اللوحة مباشرة على كل الأجهزة بدون أي إعدادات
-  const SUPABASE_URL = "";
-  const SUPABASE_KEY = "";
+  // بيانات اتصال المشروع (Publishable Public Key — محمي عبر سياسات RLS)
+  const SUPABASE_URL = "https://rljlqouydpawdpqcxaax.supabase.co";
+  const SUPABASE_KEY = "sb_publishable_Ns2akPjCPBq0moxr7yHgDQ_XSlAtR4J";
 
   // Pipeline Stages Configuration
   const STAGES = [
